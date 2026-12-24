@@ -14,6 +14,16 @@ streaming and tool calls across OpenAI, Gemini and Groq.
 
 There are no team API keys yet, so keep it on localhost.
 
+## Logs
+
+Every line carries the request id, which callers also get back as `x-request-id`.
+Message content, tool arguments and keys are never logged. Set `LOG_LEVEL` in `.env`.
+
+## Add or change a provider
+
+Each provider has its own file in `src/tomato/gateway/providers/`. Shared HTTP, streaming
+and error handling is in `base.py`; a provider can override any of it.
+
 ## Test
 
     uv run pytest                          # fake provider, no keys needed

@@ -161,3 +161,65 @@ def test_routing_skips_providers_without_a_key():
     assert router.choose("auto", providers)[0].name == "groq"
     with pytest.raises(ProviderError, match="openai has no API key"):
         router.choose("gpt-6-luna", providers)
+
+
+def finished(caplog, request_id: str) -> list[str]:
+    """Log lines of one request, once its last line has been written."""
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        lines = [r.getMessage() for r in caplog.records
+                 if getattr(r, "request_id", None) == request_id]
+        if any(line.startswith("request finished") for line in lines):
+            return lines
+        time.sleep(0.01)
+    raise AssertionError(f"request {request_id} never finished: {lines}")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_logs_follow_a_request_by_id(client, caplog, stream):
+    raw = client.chat.completions.with_raw_response.create(
+        model="auto", messages=user("hi"), stream=stream)
+    if stream:
+        list(raw.parse())
+    lines = "\n".join(finished(caplog, raw.headers["x-request-id"]))
+    assert "routed requested='auto' provider=openai" in lines
+    assert "provider responded provider=openai model=gpt-6-luna status=200" in lines
+    assert "status=200" in lines
+    assert ("stream ended outcome='complete'" in lines) == stream
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("status:429", "kind=rate_limited"),
+    ("slow", "kind=timeout"),
+    ("status:400", "kind=bad_request"),
+])
+def test_failures_are_logged(client, caplog, command, expected):
+    with pytest.raises(openai.APIStatusError) as caught:
+        client.chat.completions.create(model="auto", messages=user(command))
+    lines = "\n".join(finished(caplog, caught.value.response.headers["x-request-id"]))
+    assert f"provider failed provider=openai {expected}" in lines
+
+
+def test_hang_up_is_logged(client, caplog):
+    raw = client.chat.completions.with_raw_response.create(
+        model="auto", messages=user("endless"), stream=True)
+    stream = raw.parse()
+    next(iter(stream))
+    stream.close()
+    lines = "\n".join(finished(caplog, raw.headers["x-request-id"]))
+    assert "stream ended outcome='caller disconnected'" in lines
+
+
+def test_logs_never_contain_content_or_keys(client, caplog):
+    caplog.set_level("DEBUG", logger="tomato")
+    secret = "my number is 9876543210"
+    for text in (secret, "status:400", "gemini bad key"):
+        messages = [{"role": "system", "content": secret}, *user(text)]
+        try:
+            client.chat.completions.create(model="auto", messages=messages, tools=TOOLS)
+        except openai.APIStatusError:
+            pass
+    ours = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("tomato"))
+    assert ours.count("request finished") >= 2
+    for leak in ("9876543210", "key-openai", "upstream says no", "AIza"):
+        assert leak not in ours
