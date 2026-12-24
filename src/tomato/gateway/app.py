@@ -1,22 +1,35 @@
-import json
 import logging
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
-from tomato.gateway import router
-from tomato.gateway.errors import ErrorKind, ProviderError, error_body
-from tomato.gateway.middleware import RequestLogMiddleware
+from tomato.gateway import eval_hooks
+from tomato.gateway.auth import Authenticator
+from tomato.gateway.breaker import CircuitBreaker
+from tomato.gateway.chat import ChatService
+from tomato.gateway.errors import GatewayError, InvalidRequest
+from tomato.gateway.executor import Executor
+from tomato.gateway.limits import Limiter
 from tomato.gateway.providers import build_providers
+from tomato.gateway.router import failing_providers
 from tomato.gateway.schemas import ChatRequest
+from tomato.gateway.traces import TracePublisher
+from tomato.shared import db, streams
 from tomato.shared.config import Settings
-from tomato.shared.logs import configure_logging
+from tomato.shared.logs import RequestLogMiddleware, configure_logging
+from tomato.shared.teams import Identity
 
 logger = logging.getLogger(__name__)
+
+
+async def _identify(
+    request: Request, authorization: Annotated[str | None, Header()] = None
+) -> Identity:
+    return await request.app.state.authenticator.identify(authorization)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,86 +40,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         timeout = httpx.Timeout(settings.read_timeout_s, connect=settings.connect_timeout_s)
         limits = httpx.Limits(max_connections=500, max_keepalive_connections=100)
+        pool = await db.connect(settings.database_url)
+        redis = streams.connect(settings.redis_url)
+        traces = TracePublisher(redis)
         async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
-            app.state.providers = build_providers(settings, client)
-            ready = [name for name, p in app.state.providers.items() if p.configured]
-            if ready:
-                logger.info("gateway started providers=%s", ",".join(ready))
+            providers = build_providers(settings, client)
+            configured = [name for name, provider in providers.items() if provider.configured]
+            breaker = CircuitBreaker(settings.breaker_failures, settings.breaker_open_s)
+            executor = Executor(providers, breaker, settings.retry_backoff_s)
+            app.state.settings = settings
+            app.state.pool = pool
+            app.state.configured = configured
+            app.state.authenticator = Authenticator(pool)
+            app.state.chat = ChatService(
+                executor, set(configured), Limiter(redis, pool), traces, settings.usd_to_inr)
+            traces.start()
+            if configured:
+                logger.info("gateway started providers=%s eval_hooks=%s",
+                            ",".join(configured), settings.eval_hooks_enabled)
             else:
                 logger.warning("gateway started but no provider has an API key")
             yield
             logger.info("gateway stopping")
+            await app.state.chat.drain()
+            await traces.stop()
+        await redis.aclose()
+        await pool.close()
 
     app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
     app.add_middleware(RequestLogMiddleware)
+    if settings.eval_hooks_enabled:
+        app.include_router(eval_hooks.router)
 
-    @app.exception_handler(ProviderError)
-    async def provider_error(_: Request, exc: ProviderError) -> JSONResponse:
-        _log_failure(exc)
-        return JSONResponse(exc.body(), status_code=exc.client_status)
+    @app.exception_handler(GatewayError)
+    async def gateway_error(_: Request, exc: GatewayError) -> JSONResponse:
+        # Only the code: the message can quote the caller's request.
+        logger.warning("request failed status=%d code=%s", exc.status, exc.code)
+        return JSONResponse(exc.body(), status_code=exc.status, headers=exc.headers)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
         problem = exc.errors()[0]
         where = ".".join(str(part) for part in problem["loc"][1:])
-        message = f"{where}: {problem['msg']}" if where else problem["msg"]
         logger.warning("invalid request field=%r problem=%s", where, problem["type"])
-        return JSONResponse(error_body(message, ErrorKind.BAD_REQUEST), status_code=400)
+        error = InvalidRequest(f"{where}: {problem['msg']}" if where else problem["msg"])
+        return JSONResponse(error.body(), status_code=error.status)
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(body: ChatRequest, request: Request):
-        provider, model = router.choose(body.model, request.app.state.providers)
-        payload = body.payload() | {"model": model}
-        logger.info(
-            "routed requested=%r provider=%s model=%s stream=%s tools=%d",
-            body.model, provider.name, model, bool(body.stream), len(payload.get("tools") or []),
-        )
-        headers = {"x-tomato-provider": provider.name, "x-tomato-model": model}
-
-        if not body.stream:
-            return JSONResponse(await provider.complete(payload), headers=headers)
-
-        # Wait for the first chunk before answering. Until then a failure is still a
-        # normal HTTP error, and later a chance to fall back to another provider.
-        chunks = provider.stream(payload)
-        try:
-            first = await anext(chunks)
-        except StopAsyncIteration:
-            raise ProviderError(
-                ErrorKind.SERVER_ERROR, provider.name, f"{provider.name} sent an empty stream"
-            ) from None
-        return StreamingResponse(
-            _to_sse(first, chunks),
-            media_type="text/event-stream",
-            headers=headers | {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+    async def chat_completions(
+        body: ChatRequest,
+        request: Request,
+        who: Annotated[Identity, Depends(_identify)],
+        x_tomato_chaos: Annotated[str | None, Header()] = None,
+    ):
+        return await request.app.state.chat.handle(body, who, failing_providers(x_tomato_chaos))
 
     return app
-
-
-async def _to_sse(first: dict, chunks: AsyncIterator[dict]) -> AsyncIterator[str]:
-    outcome, count = "caller disconnected", 1
-    try:
-        yield _event(first)
-        async for chunk in chunks:
-            count += 1
-            yield _event(chunk)
-        outcome = "complete"
-        yield "data: [DONE]\n\n"
-    except ProviderError as exc:
-        # The 200 is already sent, so the error travels inside the stream.
-        outcome = "provider failed"
-        _log_failure(exc)
-        yield _event(exc.body())
-    finally:
-        logger.info("stream ended outcome=%r chunks=%d", outcome, count)
-        await chunks.aclose()  # also stops the provider if the caller hangs up
-
-
-def _log_failure(exc: ProviderError) -> None:
-    # Only the kind: the message can quote the caller's request.
-    logger.warning("provider failed provider=%s kind=%s", exc.provider, exc.kind)
-
-
-def _event(data: dict) -> str:
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"

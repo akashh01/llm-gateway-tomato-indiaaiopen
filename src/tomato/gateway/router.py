@@ -1,29 +1,34 @@
-"""Which provider and model serve a request.
+"""Turns the requested model name into an ordered list of models to try."""
 
-A fixed table for now. Iteration 3 replaces the inside of `choose` with team
-policies (cheapest, fastest, best) and fallback.
-"""
+from collections.abc import Collection
+from dataclasses import dataclass
 
-from tomato.gateway.errors import ErrorKind, ProviderError
-from tomato.gateway.providers import Provider
-
-# model -> provider. For unknown names such as "auto", the first model whose
-# provider has a key is used.
-MODELS = {
-    "gpt-6-luna": "openai",
-    "gemini-helium": "gemini",
-    "gemini-3.5-flash-lite": "gemini",
-    "openai/gpt-oss-120b": "groq",
-    "openai/gpt-oss-20b": "groq",
-}
+from tomato.gateway.catalog import MODELS, POLICIES, Model
+from tomato.gateway.errors import ServiceUnavailable
+from tomato.shared.teams import Policy
 
 
-def choose(model: str, providers: dict[str, Provider]) -> tuple[Provider, str]:
-    candidates = [model] if model in MODELS else list(MODELS)
-    for name in candidates:
-        provider = providers[MODELS[name]]
-        if provider.configured:
-            return provider, name
-    if model in MODELS:
-        raise ProviderError(ErrorKind.AUTH, MODELS[model], f"{MODELS[model]} has no API key set")
-    raise ProviderError(ErrorKind.AUTH, "none", "no provider has an API key set")
+@dataclass(frozen=True)
+class Plan:
+    policy: Policy
+    models: list[Model]
+
+
+def plan(requested: str, team_policy: Policy, configured: Collection[str]) -> Plan:
+    """`requested` may be a policy name, a model name, or anything else, such as "auto"."""
+    policy = requested if requested in POLICIES else team_policy
+    names = POLICIES[policy]
+    if requested in MODELS:
+        names = [requested, *(name for name in names if name != requested)]
+    models = [MODELS[name] for name in names if MODELS[name].provider in configured]
+    if not models:
+        raise ServiceUnavailable("no provider has an API key set")
+    return Plan(policy, models)
+
+
+def failing_providers(chaos_header: str | None) -> set[str]:
+    """Reads `X-Tomato-Chaos: fail-provider=<name>`. Several names may be comma separated."""
+    key, _, names = (chaos_header or "").partition("=")
+    if key.strip().lower() != "fail-provider":
+        return set()
+    return {name.strip().lower() for name in names.split(",") if name.strip()}

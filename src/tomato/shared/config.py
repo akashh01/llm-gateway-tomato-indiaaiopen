@@ -9,6 +9,20 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    # Defaults match docker-compose.yml.
+    database_url: str = "postgresql://tomato:tomato@127.0.0.1:5432/tomato"
+    redis_url: str = "redis://127.0.0.1:6379/0"
+
+    # Empty means the admin API refuses every request.
+    admin_token: SecretStr = SecretStr("")
+
+    # /api/eval/* lets anyone create a team, so it is off unless asked for. Teams it
+    # creates without a budget get this one, which limits what a stranger can spend.
+    eval_hooks_enabled: bool = False
+    eval_default_budget_inr: float = 50.0
+
+    usd_to_inr: float = 90.0
+
     openai_api_key: SecretStr = SecretStr("")
     openai_base_url: str = "https://api.openai.com/v1"
 
@@ -20,4 +34,8 @@ class Settings(BaseSettings):
 
     connect_timeout_s: float = 5.0
     # Longest silence we accept from a provider, not the total length of a reply.
-    read_timeout_s: float = 60.0
+    read_timeout_s: float = 30.0
+
+    retry_backoff_s: float = 0.25
+    breaker_failures: int = 5
+    breaker_open_s: float = 30.0

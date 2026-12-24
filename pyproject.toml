@@ -8,9 +8,11 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.32.0",
     "fastapi>=0.168.4",
     "httpx>=0.29.0",
     "pydantic-settings>=2.16.4",
+    "redis>=8.2.1",
     "uvicorn[standard]>=0.58.0",
 ]
 
@@ -22,12 +24,14 @@ build-backend = "uv_build"
 dev = [
     "openai>=3.76.1",
     "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.17.8",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-n 4 --dist loadfile"
 
 [tool.ruff]
 line-length = 100

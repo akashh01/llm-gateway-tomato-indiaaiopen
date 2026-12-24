@@ -1,20 +1,37 @@
-"""Tests run the real gateway over real sockets, against a fake provider."""
+"""Tests run the real gateway over real sockets, with real Postgres and Redis.
+
+Only the LLM providers are fake. Start the databases first: docker compose up -d
+"""
 
 import asyncio
 import json
+import os
 import threading
 import time
+from types import SimpleNamespace
 
+import asyncpg
+import httpx
 import openai
 import pytest
+import redis
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from tomato.gateway.app import create_app
 from tomato.shared.config import Settings
+from tomato.shared.teams import hash_key
+from tomato.workers import traces as trace_worker
 
-CHUNK_GAP_S = 0.15
+CHUNK_GAP_S = 0.05
+USAGE = {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": 1200}
+
+# Test files run in parallel processes, so each process gets databases of its own.
+_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+_POSTGRES = "postgresql://tomato:tomato@127.0.0.1:5432/"
+DATABASE = f"tomato_test_{_WORKER}"
+REDIS_URL = f"redis://127.0.0.1:6379/{15 - int(_WORKER.removeprefix('gw')) % 8}"
 
 
 def _reply(message: dict, finish: str = "stop") -> dict:
@@ -22,7 +39,7 @@ def _reply(message: dict, finish: str = "stop") -> dict:
         "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "fake",
         "choices": [{"index": 0, "message": {"role": "assistant", **message},
                      "finish_reason": finish}],
-        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        "usage": USAGE,
     }
 
 
@@ -37,7 +54,10 @@ def _call(arguments: str) -> dict:
 
 
 class FakeProvider:
-    """The last user message picks the behaviour, e.g. "status:500"."""
+    """The last user message picks the behaviour, e.g. "status:500".
+
+    "status:500@openai,groq" limits it to those providers; the others answer normally.
+    """
 
     def __init__(self):
         self.requests: list[dict] = []
@@ -49,16 +69,24 @@ class FakeProvider:
         body = await request.json()
         self.requests.append({"provider": provider, "auth": request.headers["authorization"],
                               **body})
-        command = body["messages"][-1]["content"]
+        command, _, only = body["messages"][-1]["content"].partition("@")
+        if only and provider not in only.split(","):
+            command = "hi"
+        if command == "flaky" and len(self.requests) == 1:
+            command = "status:500"
         if command.startswith("status:"):
             error = {"error": {"message": "upstream says no"}}
-            return JSONResponse(error, status_code=int(command.split(":")[1]))
+            _, status, *retry_after = command.split(":")
+            headers = {"retry-after": retry_after[0]} if retry_after else {}
+            return JSONResponse(error, status_code=int(status), headers=headers)
         if command == "gemini bad key":
             return JSONResponse([{"error": {"message": "API key not valid: AIza-secret"}}], 400)
         if command == "slow":
             await asyncio.sleep(3)
+        if command == "a moment":
+            await asyncio.sleep(0.2)
         if body.get("stream"):
-            return StreamingResponse(self.stream(command, bool(body.get("tools"))),
+            return StreamingResponse(self.stream(command, body),
                                      media_type="text/event-stream")
         if body.get("tools"):
             call = {"id": "call_1", "type": "function",
@@ -66,11 +94,11 @@ class FakeProvider:
             return _reply({"content": None, "tool_calls": [call]}, "tool_calls")
         return _reply({"content": f"hello from {provider}"})
 
-    async def stream(self, command: str, tools: bool):
+    async def stream(self, command: str, body: dict):
         if command == "empty":
             yield "data: [DONE]\n\n"
             return
-        if tools:
+        if body.get("tools"):
             yield _chunk({"role": "assistant", "tool_calls": [{
                 "index": 0, "id": "call_1", "type": "function",
                 "function": {"name": "get_order", "arguments": ""}}]})
@@ -89,6 +117,10 @@ class FakeProvider:
             self.closed_early.set()
             raise
         yield _chunk({}, "stop")
+        if (body.get("stream_options") or {}).get("include_usage"):
+            usage = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1,
+                     "model": "fake", "choices": [], "usage": USAGE}
+            yield f"data: {json.dumps(usage)}\n\n"
         yield "data: [DONE]\n\n"
 
 
@@ -104,19 +136,49 @@ def _serve(app: FastAPI):
     return f"http://127.0.0.1:{port}", server, thread
 
 
+async def _recreate_database() -> None:
+    connection = await asyncpg.connect(_POSTGRES + "tomato")
+    await connection.execute(f"DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)")
+    await connection.execute(f"CREATE DATABASE {DATABASE}")
+    await connection.close()
+
+
+def sql(query: str, *args) -> list[asyncpg.Record]:
+    async def run():
+        connection = await asyncpg.connect(_POSTGRES + DATABASE)
+        try:
+            return await connection.fetch(query, *args)
+        finally:
+            await connection.close()
+
+    return asyncio.run(run())
+
+
 @pytest.fixture(scope="session")
-def _servers():
+def settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        database_url=_POSTGRES + DATABASE, redis_url=REDIS_URL,
+        admin_token="admin-secret", eval_hooks_enabled=True,
+        openai_api_key="key-openai", gemini_api_key="key-gemini", groq_api_key="key-groq",
+        read_timeout_s=0.5, retry_backoff_s=0.01, breaker_open_s=0.5, usd_to_inr=100,
+    )
+
+
+@pytest.fixture(scope="session")
+def _servers(settings):
+    asyncio.run(_recreate_database())
+    redis.Redis.from_url(REDIS_URL).flushdb()
+
     fake = FakeProvider()
     fake_url, *fake_server = _serve(fake.app)
-    settings = Settings(
-        _env_file=None,
-        openai_api_key="key-openai", openai_base_url=f"{fake_url}/openai",
-        gemini_api_key="key-gemini", gemini_base_url=f"{fake_url}/gemini",
-        groq_api_key="key-groq", groq_base_url=f"{fake_url}/groq",
-        read_timeout_s=1,
-    )
-    url, *gateway_server = _serve(create_app(settings))
-    yield fake, url
+    settings = settings.model_copy(update={
+        f"{name}_base_url": f"{fake_url}/{name}" for name in ("openai", "gemini", "groq")})
+    app = create_app(settings)
+    url, *gateway_server = _serve(app)
+    threading.Thread(
+        target=lambda: asyncio.run(trace_worker.run(settings)), daemon=True).start()
+    yield SimpleNamespace(fake=fake, app=app, url=url, settings=settings)
     for server, thread in (gateway_server, fake_server):
         server.should_exit = True
         thread.join(5)
@@ -124,13 +186,44 @@ def _servers():
 
 @pytest.fixture
 def fake(_servers) -> FakeProvider:
-    provider = _servers[0]
-    provider.requests.clear()
-    provider.closed_early.clear()
-    return provider
+    _servers.fake.requests.clear()
+    _servers.fake.closed_early.clear()
+    _servers.app.state.chat._executor.breaker._circuits.clear()  # tests must not share outages
+    return _servers.fake
 
 
 @pytest.fixture
-def client(_servers, fake) -> openai.OpenAI:
-    """The official OpenAI client, pointed at the gateway."""
-    return openai.OpenAI(base_url=f"{_servers[1]}/v1", api_key="unused-for-now", max_retries=0)
+def gateway_url(_servers) -> str:
+    return _servers.url
+
+
+@pytest.fixture
+def new_client(_servers, fake):
+    """Creates a team with the given limits and returns an OpenAI client using its key."""
+
+    def create(policy="cheapest", budget_tokens=None, **limits) -> openai.OpenAI:
+        reply = httpx.post(f"{_servers.url}/api/eval/team", json=limits)
+        assert reply.status_code == 200, reply.text
+        api_key = reply.json()["api_key"]
+        sql("""UPDATE teams SET policy = $2, budget_tokens = $3
+               WHERE id = (SELECT team_id FROM api_keys WHERE key_hash = $1)""",
+            hash_key(api_key), policy, budget_tokens)
+        return openai.OpenAI(base_url=f"{_servers.url}/v1", api_key=api_key, max_retries=0)
+
+    return create
+
+
+@pytest.fixture
+def client(new_client) -> openai.OpenAI:
+    return new_client()
+
+
+def trace_of(response) -> asyncpg.Record:
+    """The saved trace of a response, once the worker has written it."""
+    request_id = response.headers["x-request-id"]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if rows := sql("SELECT * FROM traces WHERE request_id = $1", request_id):
+            return rows[0]
+        time.sleep(0.05)
+    raise AssertionError(f"no trace for {request_id}")

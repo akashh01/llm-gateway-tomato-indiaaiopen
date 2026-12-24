@@ -4,10 +4,6 @@ import openai
 import pytest
 
 from tests.conftest import CHUNK_GAP_S
-from tomato.gateway import router
-from tomato.gateway.errors import ProviderError
-from tomato.gateway.providers import build_providers
-from tomato.shared.config import Settings
 
 ONE_PER_PROVIDER = {
     "openai": "gpt-6-luna",
@@ -34,7 +30,7 @@ def tool_history(**extra) -> list[dict]:
 def test_chat_reaches_the_right_provider(client, fake, provider, model):
     reply = client.chat.completions.create(model=model, messages=user("hi"))
     assert reply.choices[0].message.content == f"hello from {provider}"
-    assert reply.usage.total_tokens == 7
+    assert reply.usage.total_tokens == 1200
     assert fake.requests[0]["auth"] == f"Bearer key-{provider}"
     assert fake.requests[0]["model"] == model
 
@@ -77,27 +73,27 @@ def test_streamed_tool_calls(client, model):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("command,status,code", [
-    ("status:429", 429, "rate_limited"),
-    ("status:500", 502, "server_error"),
-    ("status:503", 502, "server_error"),
-    ("status:401", 502, "auth"),
-    ("status:400", 400, "bad_request"),
-    ("gemini bad key", 502, "auth"),
-    ("slow", 504, "timeout"),
+@pytest.mark.parametrize("command,reason", [
+    ("status:429", "rate_limited"),
+    ("status:500", "server_error"),
+    ("status:401", "auth"),
+    ("status:404", "server_error"),
+    ("gemini bad key", "auth"),
+    ("slow", "timeout"),
 ])
-def test_failures_become_clear_errors(client, command, status, code, stream):
+def test_error_when_every_model_fails(client, command, reason, stream):
     with pytest.raises(openai.APIStatusError) as caught:
         client.chat.completions.create(model="auto", messages=user(command), stream=stream)
-    assert caught.value.status_code == status
-    assert caught.value.code == code
+    assert caught.value.status_code == 503
+    assert caught.value.code == "all_models_failed"
+    assert f"gpt-6-luna ({reason})" in caught.value.message
     assert "secret" not in str(caught.value)
 
 
-def test_empty_stream_is_an_error(client):
-    with pytest.raises(openai.APIStatusError) as caught:
-        client.chat.completions.create(model="auto", messages=user("empty"), stream=True)
-    assert caught.value.status_code == 502
+def test_bad_request_is_returned_without_trying_other_models(client, fake):
+    with pytest.raises(openai.BadRequestError, match="upstream says no"):
+        client.chat.completions.create(model="auto", messages=user("status:400"))
+    assert len(fake.requests) == 1
 
 
 def test_stream_cut_short_is_not_mistaken_for_a_full_answer(client):
@@ -155,14 +151,6 @@ def test_gemini_signature_is_filled_kept_or_removed(client, fake):
     assert "extra_content" not in sent_call("openai/gpt-oss-20b", **signed)
 
 
-def test_routing_skips_providers_without_a_key():
-    providers = build_providers(Settings(_env_file=None, openai_api_key="", gemini_api_key="",
-                                         groq_api_key="k"), client=None)
-    assert router.choose("auto", providers)[0].name == "groq"
-    with pytest.raises(ProviderError, match="openai has no API key"):
-        router.choose("gpt-6-luna", providers)
-
-
 def finished(caplog, request_id: str) -> list[str]:
     """Log lines of one request, once its last line has been written."""
     deadline = time.monotonic() + 3
@@ -182,22 +170,22 @@ def test_logs_follow_a_request_by_id(client, caplog, stream):
     if stream:
         list(raw.parse())
     lines = "\n".join(finished(caplog, raw.headers["x-request-id"]))
-    assert "routed requested='auto' provider=openai" in lines
+    assert "requested='auto' policy=cheapest provider=openai" in lines
     assert "provider responded provider=openai model=gpt-6-luna status=200" in lines
     assert "status=200" in lines
-    assert ("stream ended outcome='complete'" in lines) == stream
+    assert ("stream ended outcome=ok" in lines) == stream
 
 
 @pytest.mark.parametrize("command,expected", [
-    ("status:429", "kind=rate_limited"),
-    ("slow", "kind=timeout"),
-    ("status:400", "kind=bad_request"),
+    ("status:429", "result=rate_limited"),
+    ("slow", "result=timeout"),
+    ("status:400", "result=bad_request"),
 ])
 def test_failures_are_logged(client, caplog, command, expected):
     with pytest.raises(openai.APIStatusError) as caught:
         client.chat.completions.create(model="auto", messages=user(command))
     lines = "\n".join(finished(caplog, caught.value.response.headers["x-request-id"]))
-    assert f"provider failed provider=openai {expected}" in lines
+    assert f"attempt failed provider=openai model=gpt-6-luna {expected}" in lines
 
 
 def test_hang_up_is_logged(client, caplog):
@@ -207,7 +195,7 @@ def test_hang_up_is_logged(client, caplog):
     next(iter(stream))
     stream.close()
     lines = "\n".join(finished(caplog, raw.headers["x-request-id"]))
-    assert "stream ended outcome='caller disconnected'" in lines
+    assert "stream ended outcome=disconnected" in lines
 
 
 def test_logs_never_contain_content_or_keys(client, caplog):
@@ -221,5 +209,5 @@ def test_logs_never_contain_content_or_keys(client, caplog):
             pass
     ours = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("tomato"))
     assert ours.count("request finished") >= 2
-    for leak in ("9876543210", "key-openai", "upstream says no", "AIza"):
+    for leak in ("9876543210", "key-openai", client.api_key, "upstream says no", "AIza"):
         assert leak not in ours

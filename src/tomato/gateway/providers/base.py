@@ -77,7 +77,10 @@ class Provider(ABC):
                     (time.perf_counter() - start) * 1000,
                 )
                 if not response.is_success:
-                    raise self._http_error(response.status_code, await response.aread())
+                    raise self._http_error(
+                        response.status_code, await response.aread(),
+                        response.headers.get("retry-after"),
+                    )
                 yield response
         except httpx.TimeoutException as exc:
             raise self._error(ErrorKind.TIMEOUT, "timed out") from exc
@@ -87,14 +90,21 @@ class Provider(ABC):
     def _error(self, kind: ErrorKind, detail: str) -> ProviderError:
         return ProviderError(kind, self.name, f"{self.name} {detail}")
 
-    def _http_error(self, status: int, body: bytes) -> ProviderError:
+    def _http_error(
+        self, status: int, body: bytes, retry_after: str | None = None
+    ) -> ProviderError:
         message = _upstream_message(body)
         # Gemini reports a bad key as a 400. Auth messages can echo part of our key,
         # so they are never passed on.
         if status in (401, 403) or (status == 400 and "api key" in message.lower()):
             return self._error(ErrorKind.AUTH, "rejected the gateway's credentials")
-        if status == 429:
-            return self._error(ErrorKind.RATE_LIMITED, "is rate limiting requests")
+        # 413 is Groq's answer to a request larger than our per-minute token allowance.
+        if status in (413, 429):
+            error = self._error(ErrorKind.RATE_LIMITED, "is rate limiting requests")
+            error.retry_after_s = _seconds(retry_after)
+            return error
+        if status == 404:  # the model was retired, or our account cannot use it
+            return self._error(ErrorKind.SERVER_ERROR, "does not offer this model")
         if status == 408:
             return self._error(ErrorKind.TIMEOUT, "timed out")
         if status >= 500:
@@ -138,3 +148,10 @@ def _upstream_message(body: bytes) -> str:
         return str(data["error"]["message"])
     except (ValueError, LookupError, TypeError):
         return "no details given"
+
+
+def _seconds(retry_after: str | None) -> float | None:
+    try:
+        return max(0.0, float(retry_after))
+    except (TypeError, ValueError):  # missing, or given as a date
+        return None

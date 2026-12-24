@@ -2,20 +2,26 @@
 
     uv run python scripts/live_check.py [http://127.0.0.1:8000]
 
-Makes 4 small calls to every provider that has a key.
+Makes about 5 small calls to every provider that has a key, plus one with that provider
+failed on purpose. Needs EVAL_HOOKS_ENABLED=true, to create itself a team.
 """
 
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import openai
 
-from tomato.gateway.router import MODELS
+from tomato.gateway.catalog import MODELS
 from tomato.shared.config import Settings
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
-client = openai.OpenAI(base_url=f"{BASE}/v1", api_key="unused-for-now", max_retries=0, timeout=90)
+team = httpx.post(f"{BASE}/api/eval/team", json={"budget_inr": 20}, timeout=10)
+if team.status_code != 200:
+    sys.exit(f"Could not create a team ({team.status_code}). Is EVAL_HOOKS_ENABLED=true?")
+client = openai.OpenAI(base_url=f"{BASE}/v1", api_key=team.json()["api_key"],
+                       max_retries=0, timeout=90)
 TOOLS = [{"type": "function", "function": {
     "name": "get_order", "description": "Look up an order by its number",
     "parameters": {"type": "object", "properties": {"id": {"type": "integer"}},
@@ -65,9 +71,32 @@ def streamed_tools(model):
     assert finish == "tool_calls", finish
 
 
+def served_by(model, **options) -> str:
+    raw = client.chat.completions.with_raw_response.create(
+        model=model, messages=[{"role": "user", "content": "Say hi"}], **options)
+    assert raw.parse().choices
+    return raw.headers["x-tomato-provider"]
+
+
+def own_provider(model):
+    """The other steps only prove something if fallback did not quietly take over."""
+    assert served_by(model) == MODELS[model].provider, "another provider answered"
+
+
+def chaos(model):
+    provider = MODELS[model].provider
+    other = served_by(model, extra_headers={"X-Tomato-Chaos": f"fail-provider={provider}"})
+    assert other != provider
+
+
 def check(provider: str, model: str) -> bool:
     ok = True
-    for step in (chat, stream, tools, streamed_tools):
+    steps = [own_provider, chat, stream, tools, streamed_tools]
+    if len(targets) > 1:
+        steps.append(chaos)
+    else:
+        print("SKIP  chaos: needs keys for two providers")
+    for step in steps:
         try:
             step(model)
             print(f"PASS  {provider:7} {step.__name__}")
@@ -79,7 +108,8 @@ def check(provider: str, model: str) -> bool:
 
 settings = Settings()
 targets = {}
-for model, provider in MODELS.items():
+for model, info in MODELS.items():
+    provider = info.provider
     if getattr(settings, f"{provider}_api_key").get_secret_value():
         targets.setdefault(provider, model)
     else:
