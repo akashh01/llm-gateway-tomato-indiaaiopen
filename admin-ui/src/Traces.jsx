@@ -1,35 +1,88 @@
 import { Fragment, useEffect, useState } from "react";
 import { api } from "./api.js";
-import { count, duration, rupees, time } from "./format.js";
+import Drawer from "./Drawer.jsx";
+import { count, duration, rupees, shortTime, time } from "./format.js";
+import Icon from "./Icon.jsx";
 
 const PAGE = 50;
 const FILTERS = {
-  all: "All requests", errors: "Errors", refused: "Refused", fallbacks: "Fallbacks",
+  all: "All", errors: "Errors", refused: "Refused", fallbacks: "Fallbacks",
   cache_hits: "Cache hits",
 };
 
+const answeredBy = (t) =>
+  t.model ? `${t.provider}: ${t.model}` : t.cache === "hit" ? "cache" : "–";
 const isError = (t) => t.status >= 500 || t.outcome.startsWith("stream_");
 
-function Details({ trace }) {
-  const facts = {
-    "Request id": trace.request_id,
-    "Asked for": `${trace.requested_model}${trace.stream ? " (streamed)" : ""}`,
-    "HTTP status": trace.status,
-    Tokens: `${count(trace.prompt_tokens)} in, ${count(trace.completion_tokens)} out` +
-      (trace.usage_estimated ? " (estimated)" : ""),
-    "First token": duration(trace.first_token_ms),
-    "Models tried": trace.attempts.map((a) => `${a.model}: ${a.result}`).join(" → ") || "none",
-    "Personal data hidden":
-      Object.entries(trace.redactions ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ") || "none",
-    "JSON repaired": trace.output_repaired ? "yes" : "no",
-    "Cache similarity": trace.cache_similarity?.toFixed(3) ?? "–",
-  };
+function Result({ trace }) {
+  const kind = isError(trace) ? "bad" : trace.status >= 400 ? "warn" : "good";
+  return <span className={`badge ${kind}`}>{trace.outcome.replaceAll("_", " ")}</span>;
+}
+
+function Facts({ title, facts }) {
   return (
-    <dl>
-      {Object.entries(facts).map(([name, value]) => (
-        <Fragment key={name}><dt>{name}</dt><dd>{value}</dd></Fragment>
-      ))}
-    </dl>
+    <section>
+      <h3>{title}</h3>
+      <dl>
+        {Object.entries(facts).map(([name, value]) => (
+          <Fragment key={name}><dt>{name}</dt><dd>{value}</dd></Fragment>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
+function Details({ trace: t }) {
+  return (
+    <>
+      <div className="summary">
+        <div><span className="muted">Result</span><Result trace={t} /></div>
+        <div><span className="muted">Latency</span><b>{duration(t.latency_ms)}</b></div>
+        <div><span className="muted">Cost</span><b>{rupees(t.cost_inr)}</b></div>
+        <div><span className="muted">Tokens</span><b>{count(t.total_tokens)}</b></div>
+      </div>
+      <section>
+        <h3>Models tried</h3>
+        {t.attempts.length > 0 ? (
+          <ol className="attempts">
+            {t.attempts.map((a, i) => (
+              <li key={i}>
+                {a.model}
+                <span className={`badge ${a.result === "ok" ? "good" : "bad"}`}>
+                  {a.result.replaceAll("_", " ")}
+                </span>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="muted">
+            {t.cache === "hit" ? "None. The answer came from the cache." : "None. It stopped before that."}
+          </p>
+        )}
+      </section>
+      <Facts title="Request" facts={{
+        Id: <code>{t.request_id}</code>,
+        Team: t.team ?? "(deleted)",
+        Time: time(t.created_at),
+        "Asked for": `${t.requested_model}${t.stream ? " (streamed)" : ""}`,
+        Policy: t.policy,
+        "HTTP status": t.status,
+      }} />
+      <Facts title="Answer" facts={{
+        "Answered by": answeredBy(t),
+        "Fallback used": t.fallback ? "yes" : "no",
+        "First token": duration(t.first_token_ms),
+        Tokens: `${count(t.prompt_tokens)} in, ${count(t.completion_tokens)} out` +
+          (t.usage_estimated ? " (estimated)" : ""),
+      }} />
+      <Facts title="Guardrails and cache" facts={{
+        "Personal data hidden":
+          Object.entries(t.redactions ?? {}).map(([kind, n]) => `${n} ${kind}`).join(", ") || "none",
+        "JSON repaired": t.output_repaired ? "yes" : "no",
+        Cache: t.cache ?? "–",
+        "Cache similarity": t.cache_similarity?.toFixed(3) ?? "–",
+      }} />
+    </>
   );
 }
 
@@ -58,58 +111,60 @@ export default function Traces({ teamId }) {
   }
   useEffect(() => { load(); }, [show]);
 
+  const opened = traces.find((t) => t.request_id === open);
+
   return (
     <>
+      <div className="page-head">
+        <div>
+          <h1>Traces</h1>
+          <p className="muted">Every request, newest first. Click one to see what happened.</p>
+        </div>
+        <button onClick={() => load()}><Icon name="refresh" />Refresh</button>
+      </div>
       <div className="row">
-        <h1>Traces</h1>
-        <select aria-label="Show" value={show} onChange={(e) => setShow(e.target.value)}>
+        <div className="segments" role="group" aria-label="Show">
           {Object.entries(FILTERS).map(([value, label]) => (
-            <option key={value} value={value}>{label}</option>
+            <button key={value} aria-pressed={show === value} onClick={() => setShow(value)}>
+              {label}
+            </button>
           ))}
-        </select>
-        <button onClick={() => load()}>Refresh</button>
+        </div>
         {teamId && <a href="#traces">One team only. Show all teams</a>}
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="card scroll">
-        <table>
+        <table className="clickable">
           <thead>
             <tr>
-              <th>Time</th><th>Team</th><th>Route</th><th>Answered by</th>
+              <th>Time</th><th>Result</th><th>Team</th><th>Policy</th><th>Answered by</th>
               <th className="number">Tokens</th><th className="number">Cost</th>
-              <th className="number">Latency</th><th>Cache</th><th>Fallback</th><th>Result</th>
+              <th className="number">Latency</th>
             </tr>
           </thead>
           <tbody>
             {traces.map((t) => (
-              <Fragment key={t.request_id}>
-                <tr>
-                  <td>
-                    <button className="link" aria-expanded={open === t.request_id}
-                      onClick={() => setOpen(open === t.request_id ? null : t.request_id)}>
-                      {time(t.created_at)}
-                    </button>
-                  </td>
-                  <td>{t.team ?? "(deleted)"} <span className="muted">{t.team_id.slice(0, 4)}</span></td>
-                  <td>{t.policy}</td>
-                  <td>{t.model ? `${t.provider}: ${t.model}` : t.cache === "hit" ? "cache" : "–"}</td>
-                  <td className="number">{count(t.total_tokens)}</td>
-                  <td className="number">{rupees(t.cost_inr)}</td>
-                  <td className="number">{duration(t.latency_ms)}</td>
-                  <td>{t.cache ?? "–"}</td>
-                  <td>{t.fallback ? "yes" : "no"}</td>
-                  <td className={isError(t) ? "error" : ""}>{t.outcome}</td>
-                </tr>
-                {open === t.request_id && (
-                  <tr><td colSpan="10"><Details trace={t} /></td></tr>
-                )}
-              </Fragment>
+              <tr key={t.request_id} onClick={() => setOpen(t.request_id)}>
+                <td><button className="link">{shortTime(t.created_at)}</button></td>
+                <td><Result trace={t} /></td>
+                <td>{t.team ?? "(deleted)"} <code>{t.team_id.slice(0, 4)}</code></td>
+                <td>{t.policy}</td>
+                <td>{t.model ?? answeredBy(t)}{t.fallback && <> <span className="badge">fallback</span></>}</td>
+                <td className="number">{count(t.total_tokens)}</td>
+                <td className="number">{rupees(t.cost_inr)}</td>
+                <td className="number">{duration(t.latency_ms)}</td>
+              </tr>
             ))}
           </tbody>
         </table>
-        {!traces.length && <p className="muted">No requests found.</p>}
+        {!traces.length && <p className="empty">No requests found.</p>}
       </div>
       {more && <button onClick={() => load(traces.at(-1))}>Show older</button>}
+      {opened && (
+        <Drawer title="Request details" subtitle={time(opened.created_at)} onClose={() => setOpen(null)}>
+          <Details trace={opened} />
+        </Drawer>
+      )}
     </>
   );
 }

@@ -5,6 +5,11 @@ export const percent = (n) => (n == null ? NONE : `${(n * 100).toFixed(1)}%`);
 export const time = (iso) =>
   new Date(iso).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "medium" });
 
+export const shortTime = (iso) =>
+  new Date(iso).toLocaleString("en-IN", {
+    day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit",
+  });
+
 export function rupees(n) {
   if (n == null) return NONE;
   const value = Number(n);

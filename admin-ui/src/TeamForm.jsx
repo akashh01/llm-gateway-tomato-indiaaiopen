@@ -30,6 +30,7 @@ export default function TeamForm({ team, role, disabled, onSave }) {
   return (
     <form onSubmit={submit}>
       <fieldset disabled={disabled} className="fields">
+        <h3>General</h3>
         <label>
           Name
           <input name="name" required maxLength="100" defaultValue={team?.name} />
@@ -40,29 +41,32 @@ export default function TeamForm({ team, role, disabled, onSave }) {
             {POLICIES.map((policy) => <option key={policy}>{policy}</option>)}
           </select>
         </label>
+        <h3>Budget per month</h3>
         <label>
-          Budget per month, ₹
+          Rupees
           <input name="budget_inr" type="number" min="0" step="any" placeholder="no limit"
             max={role === "judge" ? 50 : undefined} required={role === "judge"}
             defaultValue={team ? team.budget_inr : 50} />
         </label>
         <label>
-          Budget per month, tokens
+          Tokens
           <input name="budget_tokens" type="number" min="0" placeholder="no limit"
             defaultValue={team?.budget_tokens} />
         </label>
-        <label>
+        <h3>Guardrails</h3>
+        <label className="wide">
           Blocked topics, separated by commas
           <input name="blocked_topics" placeholder="none"
             defaultValue={team?.blocked_topics.join(", ")} />
         </label>
+        <h3>Cache</h3>
         <label>
-          Cache: least similarity, 0 to 1
+          Least similarity, 0 to 1
           <input name="cache_threshold" type="number" min="0" max="1" step="any" required
             defaultValue={team?.cache_threshold ?? 0.78} />
         </label>
         <label>
-          Cache: keep answers for, minutes
+          Keep answers for, minutes
           <input name="cache_minutes" type="number" min="0" step="any" required
             defaultValue={(team?.cache_ttl_s ?? 3600) / 60} />
         </label>

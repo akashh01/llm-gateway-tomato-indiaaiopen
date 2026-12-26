@@ -10,6 +10,7 @@ const readRpm = (form) => {
 export default function Keys({ teamId, disabled }) {
   const { data: keys, error, reload } = useApi(`/teams/${teamId}/keys`);
   const [created, setCreated] = useState(null);
+  const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState(null);
 
   async function run(action) {
@@ -24,9 +25,15 @@ export default function Keys({ teamId, disabled }) {
   const create = (event) => {
     event.preventDefault();
     const body = readRpm(event.target);
-    run(async () =>
-      setCreated((await api(`/teams/${teamId}/keys`, { method: "POST", body })).api_key));
+    run(async () => {
+      setCreated((await api(`/teams/${teamId}/keys`, { method: "POST", body })).api_key);
+      setCopied(false);
+    });
   };
+  const copy = () => navigator.clipboard.writeText(created).then(
+    () => setCopied(true),
+    () => setFailure("The browser did not allow copying. Select the key and copy it yourself."),
+  );
   const change = (event, key) => {
     event.preventDefault();
     const body = readRpm(event.target);
@@ -40,12 +47,13 @@ export default function Keys({ teamId, disabled }) {
 
   return (
     <>
-      <h2>Keys</h2>
       {(error || failure) && <p className="error" role="alert">{error || failure}</p>}
       {created && (
-        <p className="notice" role="status">
-          Copy this key now. It cannot be shown again: <code>{created}</code>
-        </p>
+        <div className="notice" role="status">
+          <b>Copy this key now. It cannot be shown again.</b>
+          <code className="key">{created}</code>
+          <button className="primary" onClick={copy}>{copied ? "Copied" : "Copy key"}</button>
+        </div>
       )}
       {keys?.length > 0 && (
         <div className="scroll">
@@ -68,8 +76,8 @@ export default function Keys({ teamId, disabled }) {
                   </td>
                   <td>{time(key.created_at)}</td>
                   <td>
-                    {key.revoked_at ? "revoked"
-                      : disabled ? "active"
+                    {key.revoked_at ? <span className="badge">revoked</span>
+                      : disabled ? <span className="badge good">active</span>
                       : <button onClick={() => revoke(key)}>Revoke</button>}
                   </td>
                 </tr>
@@ -78,12 +86,13 @@ export default function Keys({ teamId, disabled }) {
           </table>
         </div>
       )}
-      {keys?.length === 0 && <p className="muted">No keys yet.</p>}
+      {keys?.length === 0 && <p className="empty">No keys yet. The team needs one to send requests.</p>}
       {!disabled && (
-        <form className="row" onSubmit={create}>
-          <input name="rpm" type="number" min="0" placeholder="no limit"
-            aria-label="Requests per minute of the new key" />
-          <span className="muted">requests per minute</span>
+        <form className="row new-key" onSubmit={create}>
+          <label>
+            Requests per minute
+            <input name="rpm" type="number" min="0" placeholder="no limit" />
+          </label>
           <button className="primary">Create key</button>
         </form>
       )}

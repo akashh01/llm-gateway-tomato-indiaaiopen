@@ -4,7 +4,7 @@ error     our side failed: a 5xx, or a stream that broke off
 refused   a 4xx: over a limit, a blocked topic, or an invalid request
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -37,12 +37,32 @@ _NUMBERS = f"""
     count(*) FILTER (WHERE r.cache = 'hit')::float
         / nullif(count(*) FILTER (WHERE r.cache IN ('hit', 'miss')), 0) AS cache_hit_rate"""
 
+# How wide one bar of the charts is, for periods of up to this many hours.
+_BAR_WIDTHS = [(1, timedelta(minutes=5)), (24, timedelta(hours=1)), (168, timedelta(hours=6))]
+
+_TIMELINE = f"""
+    WITH bars AS (
+        SELECT date_bin($2, r.created_at, $3) AS start,
+               count(*) FILTER (WHERE {_ERROR}) AS errors,
+               count(*) FILTER (WHERE {_REFUSED}) AS refused,
+               count(*) FILTER (WHERE r.cache = 'hit' AND NOT {_ERROR}) AS cache_hits,
+               count(*) FILTER (WHERE r.cache IS DISTINCT FROM 'hit' AND r.status < 400
+                                AND NOT {_ERROR}) AS answered,
+               sum(r.cost_inr)::float AS cost_inr
+        FROM traces r WHERE r.created_at > now() - make_interval(hours => $1) GROUP BY 1)
+    SELECT start, coalesce(answered, 0) AS answered, coalesce(cache_hits, 0) AS cache_hits,
+           coalesce(refused, 0) AS refused, coalesce(errors, 0) AS errors,
+           coalesce(cost_inr, 0) AS cost_inr
+    FROM generate_series(date_bin($2, now() - make_interval(hours => $1), $3), now(), $2) start
+    LEFT JOIN bars USING (start) ORDER BY start"""
+_MIDNIGHT = datetime.fromisoformat("2026-01-01T00:00+05:30")  # so that a day's bar is an Indian day
+
 Hours = Annotated[int, Query(ge=1, le=8760)]
 
 
 @router.get("/stats")
 async def stats(request: Request, hours: Hours = 24) -> dict:
-    """Totals, and the same numbers for the 100 teams that spent the most."""
+    """Totals, the same numbers for the 100 teams that spent the most, and the charts."""
     pool: asyncpg.Pool = request.app.state.pool
     since = "r.created_at > now() - make_interval(hours => $1)"
     total = await pool.fetchrow(f"SELECT {_NUMBERS} FROM traces r WHERE {since}", hours)
@@ -51,7 +71,16 @@ async def stats(request: Request, hours: Hours = 24) -> dict:
             FROM traces r LEFT JOIN teams t ON t.id = r.team_id
             WHERE {since} GROUP BY r.team_id, t.name
             ORDER BY cost_inr DESC, requests DESC LIMIT 100""", hours)
-    return {"total": dict(total), "teams": [dict(row) for row in teams]}
+    width = next((w for most, w in _BAR_WIDTHS if hours <= most), timedelta(days=1))
+    timeline = await pool.fetch(_TIMELINE, hours, width, _MIDNIGHT)
+    # By the model that answered. A cached answer has no model.
+    models = await pool.fetch(
+        f"""SELECT r.provider, r.model, count(*) AS requests,
+                   sum(r.total_tokens)::bigint AS tokens, sum(r.cost_inr)::float AS cost_inr
+            FROM traces r WHERE {since} AND r.model IS NOT NULL
+            GROUP BY r.provider, r.model ORDER BY cost_inr DESC, requests DESC""", hours)
+    return {"total": dict(total), "teams": [dict(row) for row in teams],
+            "timeline": [dict(row) for row in timeline], "models": [dict(row) for row in models]}
 
 
 @router.get("/traces")

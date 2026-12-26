@@ -16,7 +16,11 @@ export default function Login({ onLogin }) {
 
   return (
     <form className="card login" onSubmit={submit}>
-      <h1>Tomato AI Platform</h1>
+      <img src="/icon.svg" alt="" />
+      <div>
+        <h1>Tomato AI Platform</h1>
+        <p className="muted">One gateway for every team's AI requests</p>
+      </div>
       <label>
         Username
         <input name="username" autoComplete="username" required autoFocus />

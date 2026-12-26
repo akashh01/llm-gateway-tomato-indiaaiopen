@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, setOnLoggedOut } from "./api.js";
 import Dashboard from "./Dashboard.jsx";
+import Icon from "./Icon.jsx";
 import Login from "./Login.jsx";
 import Teams from "./Teams.jsx";
 import Traces from "./Traces.jsx";
@@ -31,22 +32,24 @@ export default function App() {
   const Page = PAGES[address.page];
   const logOut = () => api("/logout", { method: "POST" }).finally(() => setRole(null));
   return (
-    <>
-      <header>
-        <strong>Tomato AI Platform</strong>
+    <div className="shell">
+      <aside>
+        <div className="brand"><img src="/icon.svg" alt="" />Tomato AI</div>
         <nav>
           {Object.keys(PAGES).map((name) => (
             <a key={name} href={`#${name}`} aria-current={name === address.page ? "page" : undefined}>
-              {name}
+              <Icon name={name} />{name}
             </a>
           ))}
         </nav>
-        <span className="muted">Logged in as {role}</span>
-        <button onClick={logOut}>Log out</button>
-      </header>
+        <div className="account">
+          <span>Logged in as <b>{role}</b></span>
+          <button className="ghost" onClick={logOut}><Icon name="logout" />Log out</button>
+        </div>
+      </aside>
       <main>
         <Page key={address.teamId} role={role} teamId={address.teamId} />
       </main>
-    </>
+    </div>
   );
 }

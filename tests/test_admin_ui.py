@@ -180,6 +180,31 @@ def test_dashboard_numbers(log_in):
     assert len(seen) == len(set(seen)) == 24
 
 
+@pytest.mark.parametrize("hours, bars", [(1, 13), (24, 25), (168, 29), (720, 31)])
+def test_charts_cover_the_whole_period(log_in, hours, bars):
+    admin = log_in("admin")
+    team_id = uuid.UUID(new_team(admin)["id"])
+
+    def totals() -> dict:
+        reply = admin.get("/admin/stats", params={"hours": hours}).json()
+        assert len(reply["timeline"]) in (bars, bars - 1)  # an extra one if both ends are cut off
+        added = {name: sum(bar[name] for bar in reply["timeline"])
+                 for name in ("answered", "cache_hits", "refused", "errors", "cost_inr")}
+        # Every request is in exactly one part of one bar.
+        assert reply["total"]["requests"] == sum(added.values()) - added["cost_inr"]
+        return added | {"model": sum(m["requests"] for m in reply["models"]
+                                     if m["model"] == "chart-model")}
+
+    before = totals()
+    add_trace(team_id, provider="p", model="chart-model")
+    add_trace(team_id, cache="hit", cost_inr=0)
+    add_trace(team_id, status=429, outcome="budget_exceeded", cost_inr=0)
+    add_trace(team_id, outcome="stream_timeout")
+    after = totals()
+    assert {name: round(after[name] - before[name], 6) for name in after} == {
+        "answered": 1, "cache_hits": 1, "refused": 1, "errors": 1, "cost_inr": 2, "model": 1}
+
+
 def test_a_team_that_was_only_refused_has_no_error_rate(log_in):
     admin = log_in("admin")
     team_id = uuid.UUID(new_team(admin)["id"])
