@@ -234,7 +234,8 @@ def test_known_keys_survive_a_postgres_outage(client, monkeypatch):
             if self.down:
                 raise ConnectionRefusedError
             return {"key_id": 1, "team_id": 2, "team": "t", "policy": "best", "rpm": None,
-                    "budget_inr": None, "budget_tokens": None}
+                    "budget_inr": None, "budget_tokens": None, "blocked_topics": [],
+                    "cache_enabled": True, "cache_threshold": 0.9, "cache_ttl_s": 60}
 
     monkeypatch.setattr("tomato.gateway.auth.CACHE_S", 0)
     pool = Pool()

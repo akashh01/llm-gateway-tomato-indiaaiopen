@@ -3,7 +3,9 @@
 Prices are USD per million tokens, from the providers' pricing pages on 2026-12-24.
 """
 
+import json
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from tomato.shared.teams import Policy
@@ -48,6 +50,23 @@ class Usage:
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
         return cls(prompt, completion, usage.get("total_tokens") or prompt + completion,
                    min(cached, prompt))
+
+    @classmethod
+    def sum(cls, usages: Iterable["Usage"]) -> "Usage":
+        usages = list(usages)
+        return cls(
+            sum(u.prompt for u in usages), sum(u.completion for u in usages),
+            sum(u.total for u in usages), sum(u.cached for u in usages),
+            any(u.estimated for u in usages),
+        )
+
+    @classmethod
+    def of_reply(cls, reply: dict, prompt_estimate: int) -> "Usage":
+        """What a whole reply reports, or our estimate if it reports nothing."""
+        if reply.get("usage"):
+            return cls.from_provider(reply["usage"])
+        text = json.dumps(reply.get("choices"), ensure_ascii=False)
+        return cls.estimate(prompt_estimate, len(text.encode()) // 4 + 1)
 
     @classmethod
     def estimate(cls, prompt: int, completion: int) -> "Usage":

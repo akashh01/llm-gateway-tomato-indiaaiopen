@@ -3,7 +3,7 @@
     uv run python -m tomato.workers.traces
 
 A trace leaves the queue only after it is saved, so stopping this worker loses nothing:
-traces wait in Redis until it is back.
+traces wait in Redis until it is back. It also deletes expired cache entries.
 """
 
 import asyncio
@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import socket
+import time
 from datetime import datetime
 from decimal import Decimal
 
@@ -34,11 +35,16 @@ COLUMNS = [
     "request_id", "created_at", "month", "team_id", "key_id", "requested_model", "policy",
     "provider", "model", "stream", "status", "outcome", "fallback", "attempts", "prompt_tokens",
     "completion_tokens", "total_tokens", "cost_inr", "usage_estimated", "first_token_ms",
-    "latency_ms",
+    "latency_ms", "redactions", "output_repaired", "cache", "cache_similarity",
 ]
 INSERT = f"""INSERT INTO traces ({", ".join(COLUMNS)})
              VALUES ({", ".join(f"${i}" for i in range(1, len(COLUMNS) + 1))})
              ON CONFLICT (request_id) DO NOTHING"""
+
+CLEANUP_EVERY_S = 60
+EXPIRED = """DELETE FROM cache_entries c USING teams t
+             WHERE t.id = c.team_id
+               AND c.created_at < now() - make_interval(secs => t.cache_ttl_s)"""
 
 Entry = tuple[str, dict[str, str]]
 
@@ -49,12 +55,16 @@ async def run(settings: Settings) -> None:
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     logger.info("trace worker started consumer=%s", consumer)
     ready = False
+    next_cleanup = 0.0
     try:
         while True:
             try:
                 if not ready:
                     await _create_group(redis)
                     ready = True
+                if time.monotonic() >= next_cleanup:
+                    await pool.execute(EXPIRED)
+                    next_cleanup = time.monotonic() + CLEANUP_EVERY_S
                 if entries := await _next_batch(redis, consumer):
                     await _save(pool, entries)
                     ids = [entry_id for entry_id, _ in entries]
@@ -114,7 +124,8 @@ async def _save(pool: asyncpg.Pool, entries: list[Entry]) -> None:
 def _to_row(trace: dict) -> list:
     trace["created_at"] = datetime.fromisoformat(trace["created_at"])
     trace["cost_inr"] = Decimal(trace["cost_inr"])
-    return [trace[column] for column in COLUMNS]
+    # .get, because traces queued by an older gateway lack the newer columns.
+    return [trace.get(column) for column in COLUMNS]
 
 
 if __name__ == "__main__":

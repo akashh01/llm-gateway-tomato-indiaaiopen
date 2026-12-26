@@ -36,12 +36,24 @@ class InvalidApiKey(GatewayError):
     status, code, type = 401, "invalid_api_key", "authentication_error"
 
 
+class TopicBlocked(GatewayError):
+    status, code, type = 400, "blocked_topic", "invalid_request_error"
+
+
+class InvalidOutput(GatewayError):
+    status, code = 502, "invalid_output"
+
+
 class ServiceUnavailable(GatewayError):
     status, code = 503, "service_unavailable"
 
 
 class AllModelsFailed(GatewayError):
     status, code = 503, "all_models_failed"
+
+
+class GuardrailUnavailable(GatewayError):
+    status, code = 503, "guardrail_unavailable"
 
 
 class RateLimitExceeded(GatewayError):

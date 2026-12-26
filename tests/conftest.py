@@ -53,6 +53,16 @@ def _call(arguments: str) -> dict:
     return {"tool_calls": [{"index": 0, "function": {"arguments": arguments}}]}
 
 
+def _vector(text: str) -> list[float]:
+    """Unit vectors. Adding "~near" or "~far" to a text makes one with that similarity to it."""
+    base, _, similarity = text.partition("~")
+    first = sum(base.encode()) % 700
+    vector = [0.0] * 768
+    vector[first] = {"": 1.0, "near": 0.95, "far": 0.7}[similarity]
+    vector[first + 1] = (1 - vector[first] ** 2) ** 0.5
+    return vector
+
+
 class FakeProvider:
     """The last user message picks the behaviour, e.g. "status:500".
 
@@ -61,15 +71,33 @@ class FakeProvider:
 
     def __init__(self):
         self.requests: list[dict] = []
+        self.small_requests: list[dict] = []  # the gateway's own yes/no questions
+        self.small_answer = "NO"
+        self.embedded: list[str] = []
+        self.embeddings_down = False
+        self.answers: list[str] = []  # what to say next, instead of "hello from ..."
         self.closed_early = threading.Event()
         self.app = FastAPI()
         self.app.post("/{provider}/chat/completions")(self.handle)
+        self.app.post("/{provider}/embeddings")(self.embed)
+
+    async def embed(self, request: Request):
+        body = await request.json()
+        self.embedded.append(body["input"])
+        if self.embeddings_down:
+            return JSONResponse({}, 500)
+        return {"data": [{"embedding": _vector(body["input"])}]}
 
     async def handle(self, provider: str, request: Request):
         body = await request.json()
+        if "Answer with one word: YES or NO." in str(body["messages"][0]["content"]):
+            self.small_requests.append(body)
+            if self.small_answer == "down":
+                return JSONResponse({}, 500)
+            return _reply({"content": self.small_answer})
         self.requests.append({"provider": provider, "auth": request.headers["authorization"],
                               **body})
-        command, _, only = body["messages"][-1]["content"].partition("@")
+        command, _, only = str(body["messages"][-1]["content"]).partition("@")
         if only and provider not in only.split(","):
             command = "hi"
         if command == "flaky" and len(self.requests) == 1:
@@ -92,7 +120,8 @@ class FakeProvider:
             call = {"id": "call_1", "type": "function",
                     "function": {"name": "get_order", "arguments": '{"id": 42}'}}
             return _reply({"content": None, "tool_calls": [call]}, "tool_calls")
-        return _reply({"content": f"hello from {provider}"})
+        return _reply({"content": self.answers.pop(0) if self.answers
+                       else f"hello from {provider}"})
 
     async def stream(self, provider: str, command: str, body: dict):
         if command == "empty":
@@ -195,6 +224,12 @@ def _servers(settings):
 @pytest.fixture
 def fake(_servers) -> FakeProvider:
     _servers.fake.requests.clear()
+    _servers.fake.small_requests.clear()
+    _servers.fake.embedded.clear()
+    _servers.fake.answers.clear()
+    _servers.fake.small_answer = "NO"
+    _servers.fake.embeddings_down = False
+    _servers.app.state.chat._cache._embedder._paused_until = 0
     _servers.fake.closed_early.clear()
     _servers.app.state.chat._executor.breaker._circuits.clear()  # tests must not share outages
     return _servers.fake
@@ -207,15 +242,17 @@ def gateway_url(_servers) -> str:
 
 @pytest.fixture
 def new_client(_servers, fake):
-    """Creates a team with the given limits and returns an OpenAI client using its key."""
+    """Creates a team with the given limits and returns an OpenAI client using its key.
 
-    def create(policy="cheapest", budget_tokens=None, **limits) -> openai.OpenAI:
+    The cache is off unless asked for, so that every request reaches the fake provider."""
+
+    def create(policy="cheapest", budget_tokens=None, cache=False, **limits) -> openai.OpenAI:
         reply = httpx.post(f"{_servers.url}/api/eval/team", json=limits)
         assert reply.status_code == 200, reply.text
         api_key = reply.json()["api_key"]
-        sql("""UPDATE teams SET policy = $2, budget_tokens = $3
+        sql("""UPDATE teams SET policy = $2, budget_tokens = $3, cache_enabled = $4
                WHERE id = (SELECT team_id FROM api_keys WHERE key_hash = $1)""",
-            hash_key(api_key), policy, budget_tokens)
+            hash_key(api_key), policy, budget_tokens, cache)
         return openai.OpenAI(base_url=f"{_servers.url}/v1", api_key=api_key, max_retries=0)
 
     return create

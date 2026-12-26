@@ -1,7 +1,8 @@
 """Logging setup.
 
 Rule for every log line: never include message content, tool arguments, API keys or
-text a provider sent back, because any of them can hold customer data.
+text a provider sent back, because any of them can hold customer data. Personal data is
+also redacted from every line, in case one breaks that rule.
 """
 
 import logging
@@ -11,6 +12,8 @@ from contextvars import ContextVar
 
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from tomato.shared.pii import redact
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +26,15 @@ class _RequestIdFilter(logging.Filter):
         return True
 
 
+class _RedactingFormatter(logging.Formatter):
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        record.message = redact(record.message)
+        return super().formatMessage(record)
+
+    def formatException(self, ei) -> str:
+        return redact(super().formatException(ei))
+
+
 def configure_logging(level: str) -> None:
     root = logging.getLogger("tomato")
     root.setLevel(level.upper())
@@ -30,7 +42,7 @@ def configure_logging(level: str) -> None:
         handler = logging.StreamHandler()
         handler.addFilter(_RequestIdFilter())
         handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s")
+            _RedactingFormatter("%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s")
         )
         root.addHandler(handler)
     # Replaced by our own "request finished" line, which has the request id and duration.

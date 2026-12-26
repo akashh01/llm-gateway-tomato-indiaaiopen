@@ -2,7 +2,7 @@
 
 An OpenAI-compatible LLM gateway in front of OpenAI, Gemini and Groq. Built in iterations; so
 far: streaming and tool calls, team API keys, routing policies, fallback with a circuit breaker,
-rate limits, token and ₹ budgets, and a trace per request.
+rate limits, token and ₹ budgets, guardrails, a semantic cache, and a trace per request.
 
 ## Run
 
@@ -37,6 +37,44 @@ Point any OpenAI client at `http://127.0.0.1:8000/v1` with the key you get back.
 Prices and the order of each policy are in `src/tomato/gateway/catalog.py`. The response headers
 `x-tomato-provider`, `x-tomato-model` and `x-tomato-fallback` say what answered.
 
+## Guardrails
+
+- **Personal data:** email, PAN, phone and Aadhaar numbers are replaced with labels such as
+  `[PHONE_1]` before anything else sees the request. Matching is loose on purpose: a harmless
+  12-digit order number is hidden too. Not caught: disguised text ("ravi at gmail dot com"),
+  numbers written as words, and text inside images. The model's reply is not redacted.
+- **Blocked topics** (per team): the topic's own name is refused at once, and a small model
+  judges the rest. Refusals are a 400 with code `blocked_topic`. If the check itself fails, the
+  request gets a 503, because an outage must not switch the policy off.
+- **JSON schema:** answers to a `response_format` of type `json_schema` are validated. A bad one
+  is sent back to the model once with the error, then it is a 502 (`invalid_output`). Streams
+  with a schema arrive only once the whole answer has been checked.
+
+The gateway's own small-model calls are charged to the team.
+
+## Semantic cache
+
+On by default, per team. An answer is reused only if every step passes:
+
+1. Everything but the last user message is identical: team, model, settings, earlier messages.
+2. The last message is the same text (done, reuse it) or similar enough to an earlier one.
+3. Its numbers and negations match.
+4. A small model confirms it is the same question. The wording is then remembered.
+
+Step 4 exists because similarity alone cannot tell. With `gemini-embedding-001`, on 20 question
+pairs, rewordings scored 0.76 to 0.88 and *different* questions 0.67 to 0.86. The default
+threshold is therefore a low 0.78. OpenAI's embedding model, used when there is no Gemini key,
+has not been measured. The first use of a new wording costs one small-model call, which for
+very short answers can cost more than answering again. Identical text is free.
+
+Never cached: requests with tools or images, words such as "today" or "latest", requests that
+contained personal data (two people's numbers get the same label), and chaos tests. Send
+`Cache-Control: no-cache` to skip the cache.
+
+Set `cache_enabled`, `cache_threshold` and `cache_ttl_s` (default one hour) on a team through the
+control plane. `x-tomato-cache` says `hit`, `miss` or `bypass`, and `GET /admin/cache` gives the
+hit rate per team. Embedding calls are not charged to teams.
+
 ## When a provider fails
 
 - 429, 5xx: one retry after a short random wait, then the next model. A `Retry-After` of more
@@ -68,7 +106,7 @@ circuit breaker, so a test cannot disturb other teams.
 
 Every log line carries the request id, which callers also get back as `x-request-id`. It is the
 key of the request's row in the `traces` table. Message content, tool arguments and keys are never
-logged or traced.
+logged or traced. The cache does store questions and answers, until they expire.
 
 ## Add or change a provider
 
@@ -79,3 +117,4 @@ and error handling is in `base.py`; a provider can override any of it.
 
     uv run pytest                          # fake providers; needs docker compose up
     uv run python scripts/live_check.py    # real providers; needs scripts/dev.py running
+    uv run python scripts/live_features.py # guardrails and cache; wait a minute in between

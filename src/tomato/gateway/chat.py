@@ -1,27 +1,35 @@
-"""One chat request from start to finish: limits, routing, reply, charge, trace."""
+"""One chat request from start to finish:
+
+limits -> redaction -> blocked topics -> cache -> providers -> output check -> charge and trace
+"""
 
 import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from tomato.gateway import router
+from tomato.gateway import router, sse
+from tomato.gateway.cache import CacheHit, CacheKey, SemanticCache, cache_key, fresh_copy
 from tomato.gateway.catalog import Model, Usage
-from tomato.gateway.errors import GatewayError, ProviderError
+from tomato.gateway.errors import GatewayError, InvalidOutput, ProviderError
 from tomato.gateway.executor import Executor, Served
+from tomato.gateway.guardrails import OutputSchema, TopicPolicy, repair_request
 from tomato.gateway.limits import Hold, Limiter, current_month
 from tomato.gateway.schemas import ChatRequest
+from tomato.gateway.sse import Collector
 from tomato.gateway.traces import TracePublisher
 from tomato.shared.logs import request_id
+from tomato.shared.pii import Redactor
 from tomato.shared.teams import Identity
 
 logger = logging.getLogger(__name__)
 
+STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 DEFAULT_OUTPUT_TOKENS = 1000  # assumed for the hold when the caller sets no maximum
 
 
@@ -41,8 +49,17 @@ class Call:
     attempts: list[dict] = field(default_factory=list)
     model: Model | None = None
     first_token_ms: int | None = None
-    usage: Usage | None = None
+    # Every model call made for this request, including the gateway's own small ones.
+    bills: list[tuple[Model, Usage]] = field(default_factory=list)
+    redactions: dict[str, int] = field(default_factory=dict)
+    repaired: bool = False
+    cache: str = "bypass"
+    cache_key: CacheKey | None = None
+    cache_similarity: float | None = None
     finishing: asyncio.Task | None = None
+
+    def bill(self, model: Model, usage: Usage) -> None:
+        self.bills.append((model, usage))
 
     def elapsed_ms(self) -> int:
         return round((time.perf_counter() - self.started) * 1000)
@@ -58,27 +75,46 @@ class ChatService:
         executor: Executor,
         configured: set[str],
         limiter: Limiter,
+        topics: TopicPolicy,
+        cache: SemanticCache,
         traces: TracePublisher,
         usd_to_inr: float,
     ):
         self._executor = executor
         self._configured = configured
         self._limiter = limiter
+        self._topics = topics
+        self._cache = cache
         self._traces = traces
         self._usd_to_inr = usd_to_inr
         self._finishing: set[asyncio.Task] = set()
 
-    async def handle(self, body: ChatRequest, who: Identity, chaos: set[str]) -> Response:
-        payload = body.payload()
+    async def handle(
+        self, body: ChatRequest, who: Identity, chaos: set[str], fresh: bool
+    ) -> Response:
+        """`fresh` means the caller does not want a cached answer."""
+        redactor = Redactor()
+        payload = redactor.payload(body.payload())
+        # The name is logged and traced, so it is redacted too.
+        requested = redactor.text(body.model)
         plan = router.plan(body.model, who.policy, self._configured)
-        call = Call(who, body.model, plan, bool(body.stream), _estimate_prompt(payload))
+        call = Call(who, requested, plan, bool(body.stream), _estimate_prompt(payload),
+                    redactions=redactor.counts)
         wants_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
-        if call.stream:  # always ask, because we need it for the bill
-            payload["stream_options"] = (payload.get("stream_options") or {}) | {
-                "include_usage": True}
         try:
+            schema = OutputSchema.of_request(payload)
             call.hold = await self._hold(call, payload)
-            served = await self._executor.run(plan, payload, call.stream, chaos, call.attempts)
+            await self._topics.check(who.blocked_topics, payload["messages"], chaos, call.bill)
+            # A cached answer would hide the failure that a chaos test wants to see. And
+            # after redaction, questions about two different people can look the same.
+            if who.cache_enabled and not (chaos or fresh or call.redactions):
+                call.cache_key = cache_key(payload, plan.policy)
+            if call.cache_key:
+                hit = await self._cache.find(who, call.cache_key, call.bill)
+                call.cache = "hit" if hit else "miss"
+                if hit:
+                    return await self._reply_from_cache(call, hit, wants_usage)
+            served = await self._serve(call, payload, schema, chaos)
         except GatewayError as exc:
             await self._finish(call, exc.status, exc.code)
             raise
@@ -88,23 +124,63 @@ class ChatService:
 
         call.model = served.model
         call.first_token_ms = call.elapsed_ms()
-        logger.info("served team=%s requested=%r policy=%s provider=%s model=%s fallback=%s",
-                    who.team_id, body.model, plan.policy, served.model.provider,
-                    served.model.name, call.fallback)
-        headers = {
-            "x-tomato-provider": served.model.provider,
-            "x-tomato-model": served.model.name,
-            "x-tomato-fallback": str(call.fallback).lower(),
-        }
-        if served.rest is None:
-            if served.reply.get("usage"):
-                call.usage = Usage.from_provider(served.reply["usage"])
-            else:
-                text = json.dumps(served.reply.get("choices"), ensure_ascii=False)
-                call.usage = Usage.estimate(call.prompt_estimate, _estimate_tokens(text))
-            await self._finish(call, 200, "ok")
-            return JSONResponse(served.reply, headers=headers)
-        return _ChatStream(self, call, served, wants_usage, headers)
+        logger.info("served team=%s requested=%r policy=%s provider=%s model=%s fallback=%s "
+                    "cache=%s", who.team_id, requested, plan.policy, served.model.provider,
+                    served.model.name, call.fallback, call.cache)
+        headers = _headers(call, served.model.provider, served.model.name)
+        if served.rest is not None:
+            return _ChatStream(self, call, served, wants_usage, headers)
+        await self._save(call, served.reply)
+        await self._finish(call, 200, "ok")
+        return _whole_reply(call, served.reply, wants_usage, headers)
+
+    async def _serve(
+        self, call: Call, payload: dict, schema: OutputSchema | None, chaos: set[str]
+    ) -> Served:
+        """With a schema, the answer is complete and checked, even if a stream was asked for:
+        text that has been streamed cannot be taken back."""
+        stream = call.stream and schema is None
+        if stream:  # always ask for usage, because we need it for the bill
+            payload = payload | {"stream_options": (payload.get("stream_options") or {}) | {
+                "include_usage": True}}
+        else:
+            payload = {k: v for k, v in payload.items() if k not in ("stream", "stream_options")}
+        served = await self._executor.run(call.plan, payload, stream, chaos, call.attempts)
+        if stream:
+            return served
+        call.bill(served.model, Usage.of_reply(served.reply, call.prompt_estimate))
+        if schema is None or not (problem := schema.problem(served.reply)):
+            return served
+
+        logger.warning("output does not match the schema, retrying model=%s", served.model.name)
+        call.repaired = True
+        others = [model for model in call.plan.models if model != served.model]
+        plan = router.Plan(call.plan.policy, [served.model, *others])
+        first_usage = served.reply.get("usage")
+        try:
+            served = await self._executor.run(
+                plan, repair_request(payload, problem), False, chaos, call.attempts)
+        except GatewayError as exc:
+            raise InvalidOutput("The model's answer did not match the JSON schema, and asking "
+                                "it to correct the answer failed.") from exc
+        call.bill(served.model, Usage.of_reply(served.reply, call.prompt_estimate))
+        if problem := schema.problem(served.reply):
+            raise InvalidOutput("The model's answer did not match the JSON schema, even after "
+                                f"one correction: {problem.detail}")
+        served.reply["usage"] = _add_usage(first_usage, served.reply.get("usage"))
+        return served
+
+    async def _reply_from_cache(self, call: Call, hit: CacheHit, wants_usage: bool) -> Response:
+        call.cache_similarity = hit.similarity
+        call.first_token_ms = call.elapsed_ms()
+        logger.info("served from cache team=%s similarity=%.3f", call.who.team_id, hit.similarity)
+        await self._finish(call, 200, "ok")
+        return _whole_reply(call, fresh_copy(hit.reply), wants_usage,
+                            _headers(call, hit.provider, hit.model))
+
+    async def _save(self, call: Call, reply: dict | None) -> None:
+        if call.cache_key and reply:
+            await self._cache.save(call.who, call.cache_key, reply, call.model)
 
     async def drain(self) -> None:
         """Let replies that have just ended finish their accounting."""
@@ -132,8 +208,8 @@ class ChatService:
         return asyncio.shield(call.finishing)
 
     async def _charge_and_trace(self, call: Call, status: int, outcome: str) -> None:
-        usage = call.usage or Usage(0, 0, 0)
-        cost = call.model.cost_micro_inr(usage, self._usd_to_inr) if call.model else 0
+        usage = Usage.sum(usage for _, usage in call.bills)
+        cost = sum(model.cost_micro_inr(usage, self._usd_to_inr) for model, usage in call.bills)
         latency_ms = call.elapsed_ms()
         if call.hold:
             await self._limiter.settle(call.hold, cost, usage.total)
@@ -159,6 +235,10 @@ class ChatService:
             "usage_estimated": usage.estimated,
             "first_token_ms": call.first_token_ms,
             "latency_ms": latency_ms,
+            "redactions": call.redactions,
+            "output_repaired": call.repaired,
+            "cache": call.cache,
+            "cache_similarity": call.cache_similarity,
         })
 
 
@@ -170,11 +250,12 @@ class _ChatStream(StreamingResponse):
         self._served = served
         self._wants_usage = wants_usage
         self._reported: dict | None = None
+        self._collector = Collector() if call.cache_key else None
         self._output_bytes = 0
         self._chunks = 0
         super().__init__(
             self._events(), media_type="text/event-stream",
-            headers=headers | {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=headers | STREAM_HEADERS,
         )
 
     async def __call__(self, scope, receive, send) -> None:
@@ -193,19 +274,23 @@ class _ChatStream(StreamingResponse):
                 if event := self._event(chunk):
                     yield event
             # Charge before saying we are done, so the caller's next request sees it.
+            if self._collector:
+                await self._service._save(self._call, self._collector.reply())
             await self._end("ok")
-            yield "data: [DONE]\n\n"
+            yield sse.DONE
         except ProviderError as exc:
             # The 200 is already sent, so the error travels inside the stream.
             self._service._executor.breaker.failure(self._call.model.name)
             await self._end(f"stream_{exc.kind}")
-            yield _sse(exc.body())
+            yield sse.event(exc.body())
         finally:
             await rest.aclose()  # also stops the provider if the caller hangs up
 
     def _event(self, chunk: dict) -> str | None:
         self._chunks += 1
         self._reported = chunk.get("usage") or self._reported
+        if self._collector:
+            self._collector.add(chunk)
         for choice in chunk.get("choices") or []:
             self._output_bytes += len(json.dumps(choice.get("delta"), ensure_ascii=False).encode())
         if not self._wants_usage:
@@ -213,21 +298,44 @@ class _ChatStream(StreamingResponse):
             chunk.pop("usage", None)
             if not chunk.get("choices"):
                 return None
-        return _sse(chunk)
+        return sse.event(chunk)
 
     def _end(self, outcome: str) -> asyncio.Future:
         call = self._call
         if call.finishing is None:
             if self._reported and outcome == "ok":
-                call.usage = Usage.from_provider(self._reported)
+                usage = Usage.from_provider(self._reported)
             else:
-                call.usage = Usage.estimate(call.prompt_estimate, self._output_bytes // 4)
+                usage = Usage.estimate(call.prompt_estimate, self._output_bytes // 4)
+            call.bill(call.model, usage)
             logger.info("stream ended outcome=%s chunks=%d", outcome, self._chunks)
         return self._service._finish(call, 200, outcome)
 
 
-def _sse(data: dict) -> str:
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+def _headers(call: Call, provider: str, model: str) -> dict[str, str]:
+    return {
+        "x-tomato-provider": provider,
+        "x-tomato-model": model,
+        "x-tomato-fallback": str(call.fallback).lower(),
+        "x-tomato-cache": call.cache,
+    }
+
+
+def _whole_reply(call: Call, reply: dict, wants_usage: bool, headers: dict[str, str]) -> Response:
+    if not call.stream:
+        return JSONResponse(reply, headers=headers)
+    chunks: Iterator[str] = sse.replay(reply, wants_usage)
+    return StreamingResponse(chunks, media_type="text/event-stream",
+                             headers=headers | STREAM_HEADERS)
+
+
+def _add_usage(first: dict | None, second: dict | None) -> dict | None:
+    """What the caller is told matches what the team is charged: both tries."""
+    if not first or not second:
+        return second or first
+    total = {key: (first.get(key) or 0) + (second.get(key) or 0)
+             for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    return second | total
 
 
 def _estimate_tokens(text: str) -> int:

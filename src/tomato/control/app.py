@@ -10,7 +10,7 @@ from typing import Annotated
 from uuid import UUID
 
 import asyncpg
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,6 +27,9 @@ class TeamIn(BaseModel):
     budget_inr: Decimal | None = Field(None, ge=0)
     budget_tokens: int | None = Field(None, ge=0)
     blocked_topics: list[str] = []
+    cache_enabled: bool = True
+    cache_threshold: float = Field(0.78, ge=0, le=1)
+    cache_ttl_s: int = Field(3600, ge=0)
 
 
 class TeamPatch(BaseModel):
@@ -39,6 +42,9 @@ class TeamPatch(BaseModel):
     budget_inr: Decimal | None = Field(None, ge=0)
     budget_tokens: int | None = Field(None, ge=0)
     blocked_topics: list[str] = None
+    cache_enabled: bool = None
+    cache_threshold: float = Field(None, ge=0, le=1)
+    cache_ttl_s: int = Field(None, ge=0)
 
 
 class KeyIn(BaseModel):
@@ -100,6 +106,25 @@ async def team_usage(team_id: UUID, pool: Pool) -> list[dict]:
                   sum(cost_inr) AS cost_inr
            FROM traces WHERE team_id = $1 GROUP BY month ORDER BY month DESC""",
         team_id,
+    )
+    return [dict(row) for row in rows]
+
+
+@router.get("/cache")
+async def cache_hit_rates(pool: Pool, hours: Annotated[int, Query(ge=1, le=8760)] = 24) -> list:
+    """Per team. Requests that could not use the cache are counted apart, as `bypassed`."""
+    rows = await pool.fetch(
+        """SELECT r.team_id, t.name AS team,
+                  count(*) FILTER (WHERE cache = 'hit') AS hits,
+                  count(*) FILTER (WHERE cache = 'miss') AS misses,
+                  count(*) FILTER (WHERE cache = 'bypass') AS bypassed,
+                  round(count(*) FILTER (WHERE cache = 'hit')::numeric
+                        / nullif(count(*) FILTER (WHERE cache IN ('hit', 'miss')), 0), 4)::float
+                      AS hit_rate
+           FROM traces r LEFT JOIN teams t ON t.id = r.team_id
+           WHERE r.created_at > now() - make_interval(hours => $1) AND cache IS NOT NULL
+           GROUP BY r.team_id, t.name ORDER BY hits DESC""",
+        hours,
     )
     return [dict(row) for row in rows]
 

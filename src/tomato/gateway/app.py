@@ -1,4 +1,5 @@
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -10,13 +11,17 @@ from fastapi.responses import JSONResponse
 from tomato.gateway import eval_hooks
 from tomato.gateway.auth import Authenticator
 from tomato.gateway.breaker import CircuitBreaker
+from tomato.gateway.cache import SemanticCache
 from tomato.gateway.chat import ChatService
+from tomato.gateway.embeddings import Embedder
 from tomato.gateway.errors import GatewayError, InvalidRequest
 from tomato.gateway.executor import Executor
+from tomato.gateway.guardrails import TopicPolicy
 from tomato.gateway.limits import Limiter
 from tomato.gateway.providers import build_providers
 from tomato.gateway.router import failing_providers
 from tomato.gateway.schemas import ChatRequest
+from tomato.gateway.small_model import SmallModel
 from tomato.gateway.traces import TracePublisher
 from tomato.shared import db, streams
 from tomato.shared.config import Settings
@@ -48,12 +53,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             configured = [name for name, provider in providers.items() if provider.configured]
             breaker = CircuitBreaker(settings.breaker_failures, settings.breaker_open_s)
             executor = Executor(providers, breaker, settings.retry_backoff_s)
+            small_model = SmallModel(executor, configured)
+            cache = SemanticCache(
+                pool, Embedder(settings, client), small_model, settings.cache_timeout_s)
             app.state.settings = settings
             app.state.pool = pool
             app.state.configured = configured
             app.state.authenticator = Authenticator(pool)
             app.state.chat = ChatService(
-                executor, set(configured), Limiter(redis, pool), traces, settings.usd_to_inr)
+                executor, set(configured), Limiter(redis, pool), TopicPolicy(small_model), cache,
+                traces, settings.usd_to_inr)
             traces.start()
             if configured:
                 logger.info("gateway started providers=%s eval_hooks=%s",
@@ -92,7 +101,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         who: Annotated[Identity, Depends(_identify)],
         x_tomato_chaos: Annotated[str | None, Header()] = None,
+        cache_control: Annotated[str | None, Header()] = None,
     ):
-        return await request.app.state.chat.handle(body, who, failing_providers(x_tomato_chaos))
+        fresh = bool(re.search(r"\bno-(cache|store)\b", cache_control or "", re.IGNORECASE))
+        return await request.app.state.chat.handle(
+            body, who, failing_providers(x_tomato_chaos), fresh)
 
     return app

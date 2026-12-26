@@ -23,6 +23,10 @@ class Identity:
     rpm: int | None
     budget_inr: Decimal | None
     budget_tokens: int | None
+    blocked_topics: tuple[str, ...]
+    cache_enabled: bool
+    cache_threshold: float
+    cache_ttl_s: int
 
 
 def hash_key(api_key: str) -> str:
@@ -34,12 +38,15 @@ def hash_key(api_key: str) -> str:
 async def find_identity(pool: asyncpg.Pool, key_hash: str) -> Identity | None:
     row = await pool.fetchrow(
         """SELECT k.id AS key_id, t.id AS team_id, t.name AS team, t.policy, k.rpm,
-                  t.budget_inr, t.budget_tokens
+                  t.budget_inr, t.budget_tokens, t.blocked_topics, t.cache_enabled,
+                  t.cache_threshold, t.cache_ttl_s
            FROM api_keys k JOIN teams t ON t.id = k.team_id
            WHERE k.key_hash = $1 AND k.revoked_at IS NULL""",
         key_hash,
     )
-    return Identity(**row) if row else None
+    if row is None:
+        return None
+    return Identity(**dict(row) | {"blocked_topics": tuple(row["blocked_topics"])})
 
 
 async def create_team(
@@ -49,11 +56,16 @@ async def create_team(
     budget_inr: Decimal | None = None,
     budget_tokens: int | None = None,
     blocked_topics: list[str] | None = None,
+    cache_enabled: bool = True,
+    cache_threshold: float = 0.78,
+    cache_ttl_s: int = 3600,
 ) -> asyncpg.Record:
     return await db.fetchrow(
-        """INSERT INTO teams (name, policy, budget_inr, budget_tokens, blocked_topics)
-           VALUES ($1, $2, $3, $4, $5) RETURNING *""",
+        """INSERT INTO teams (name, policy, budget_inr, budget_tokens, blocked_topics,
+                              cache_enabled, cache_threshold, cache_ttl_s)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *""",
         name, policy, budget_inr, budget_tokens, blocked_topics or [],
+        cache_enabled, cache_threshold, cache_ttl_s,
     )
 
 

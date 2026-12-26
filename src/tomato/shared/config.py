@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr = SecretStr("")
     groq_base_url: str = "https://api.groq.com/openai/v1"
 
+    embedding_timeout_s: float = 2.0
+    # A lookup that takes longer than this counts as a miss.
+    cache_timeout_s: float = 4.0
+
     connect_timeout_s: float = 5.0
     # Longest silence we accept from a provider, not the total length of a reply.
     read_timeout_s: float = 30.0
