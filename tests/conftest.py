@@ -86,7 +86,7 @@ class FakeProvider:
         if command == "a moment":
             await asyncio.sleep(0.2)
         if body.get("stream"):
-            return StreamingResponse(self.stream(command, body),
+            return StreamingResponse(self.stream(provider, command, body),
                                      media_type="text/event-stream")
         if body.get("tools"):
             call = {"id": "call_1", "type": "function",
@@ -94,8 +94,16 @@ class FakeProvider:
             return _reply({"content": None, "tool_calls": [call]}, "tool_calls")
         return _reply({"content": f"hello from {provider}"})
 
-    async def stream(self, command: str, body: dict):
+    async def stream(self, provider: str, command: str, body: dict):
         if command == "empty":
+            yield "data: [DONE]\n\n"
+            return
+        if body.get("tools") and provider == "gemini":  # as the real one does, 2026-12-26
+            for i, order in enumerate((42, 7)):
+                yield _chunk({"role": "assistant", "tool_calls": [{
+                    "id": f"call_{i}", "type": "function",
+                    "function": {"name": "get_order", "arguments": f'{{"id": {order}}}'}}]})
+            yield _chunk({"role": "assistant"}, "stop")
             yield "data: [DONE]\n\n"
             return
         if body.get("tools"):

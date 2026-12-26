@@ -66,6 +66,7 @@ def streamed_tools(model):
         for choice in chunk.choices:
             finish = choice.finish_reason or finish
             for call in choice.delta.tool_calls or []:
+                assert call.index is not None, "tool call has no index"
                 arguments += call.function.arguments or ""
     assert json.loads(arguments) == {"id": 42}, arguments
     assert finish == "tool_calls", finish

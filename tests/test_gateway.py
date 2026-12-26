@@ -60,16 +60,21 @@ def test_tool_calls(client, model):
     assert (call.function.name, call.function.arguments) == ("get_order", '{"id": 42}')
 
 
-@pytest.mark.parametrize("model", ONE_PER_PROVIDER.values())
-def test_streamed_tool_calls(client, model):
-    name = arguments = ""
+@pytest.mark.parametrize("model,expected", [
+    ("gpt-6-luna", {0: '{"id": 42}'}),
+    ("openai/gpt-oss-20b", {0: '{"id": 42}'}),
+    ("gemini-helium", {0: '{"id": 42}', 1: '{"id": 7}'}),  # two calls in parallel
+])
+def test_streamed_tool_calls(client, model, expected):
+    arguments, finish = {}, None
     for chunk in client.chat.completions.create(
         model=model, messages=user("hi"), tools=TOOLS, stream=True
     ):
+        finish = chunk.choices[0].finish_reason or finish
         for call in chunk.choices[0].delta.tool_calls or []:
-            name += call.function.name or ""
-            arguments += call.function.arguments or ""
-    assert (name, arguments) == ("get_order", '{"id": 42}')
+            arguments[call.index] = arguments.get(call.index, "") + call.function.arguments
+    assert arguments == expected
+    assert finish == "tool_calls"
 
 
 @pytest.mark.parametrize("stream", [False, True])
