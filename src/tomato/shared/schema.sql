@@ -17,7 +17,8 @@ ALTER TABLE teams
     ADD COLUMN IF NOT EXISTS cache_threshold double precision NOT NULL DEFAULT 0.78
         CHECK (cache_threshold BETWEEN 0 AND 1),       -- least similarity of a cache hit
     ADD COLUMN IF NOT EXISTS cache_ttl_s     integer NOT NULL DEFAULT 3600
-        CHECK (cache_ttl_s >= 0);
+        CHECK (cache_ttl_s >= 0),
+    ADD COLUMN IF NOT EXISTS created_by      text NOT NULL DEFAULT 'admin';  -- admin, judge, eval
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),

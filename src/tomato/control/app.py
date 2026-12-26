@@ -1,9 +1,9 @@
-"""Control plane: manage teams, keys, budgets and policies.
+"""Control plane: manage teams, keys, budgets and policies, and serve the admin UI.
 
 Runs as its own service. If it is down, the gateway keeps serving.
 """
 
-import secrets
+import logging
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Annotated
@@ -11,12 +11,16 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from tomato.control import auth, observability
+from tomato.control.auth import Accounts, CurrentRole, Role, current_role
 from tomato.shared import db, teams
 from tomato.shared.config import Settings
 from tomato.shared.logs import RequestLogMiddleware, configure_logging
+
+logger = logging.getLogger(__name__)
 
 
 class TeamIn(BaseModel):
@@ -58,37 +62,61 @@ def _pool(request: Request) -> asyncpg.Pool:
 
 
 Pool = Annotated[asyncpg.Pool, Depends(_pool)]
-_bearer = HTTPBearer(auto_error=False)
+async def _may_edit(role: Role, pool: asyncpg.Pool, team_id: UUID | None) -> None:
+    """The judge login is public, so it must not be able to break anyone else's team."""
+    if role == "admin" or team_id is None:
+        return
+    owner = await pool.fetchval("SELECT created_by FROM teams WHERE id = $1", team_id)
+    if owner not in (None, "judge"):  # None: no such team, which the caller reports as a 404
+        raise HTTPException(403, "The judge login can only change teams made with it")
 
 
-def _require_admin(
-    request: Request, sent: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
-) -> None:
-    expected = request.app.state.admin_token
-    if not expected:
-        raise HTTPException(503, "Set ADMIN_TOKEN to use the admin API")
-    if not sent or not secrets.compare_digest(sent.credentials.encode(), expected.encode()):
-        raise HTTPException(401, "Invalid admin token")
+def _check_judge_budget(role: Role, budget: Decimal | None, request: Request) -> None:
+    most = request.app.state.judge_max_budget_inr
+    if role == "judge" and (budget is None or budget > most):
+        raise HTTPException(403, f"The judge login can set a budget of at most ₹{most:g}")
 
 
-router = APIRouter(prefix="/admin", dependencies=[Depends(_require_admin)])
+router = APIRouter(prefix="/admin", dependencies=[Depends(current_role)])
 
 
 @router.post("/teams", status_code=201)
-async def create_team(body: TeamIn, pool: Pool) -> dict:
-    return dict(await teams.create_team(pool, **body.model_dump()))
+async def create_team(body: TeamIn, pool: Pool, role: CurrentRole, request: Request) -> dict:
+    _check_judge_budget(role, body.budget_inr, request)
+    return dict(await teams.create_team(pool, **body.model_dump(), created_by=role))
 
 
 @router.get("/teams")
-async def list_teams(pool: Pool) -> list[dict]:
-    return [dict(row) for row in await pool.fetch("SELECT * FROM teams ORDER BY created_at")]
+async def list_teams(
+    pool: Pool, search: str = "", limit: Annotated[int, Query(ge=1, le=500)] = 200
+) -> list[dict]:
+    """Newest first, with what each has used of this month's budget."""
+    rows = await pool.fetch(
+        """SELECT t.*, used.*
+           FROM (SELECT * FROM teams WHERE strpos(lower(name), lower($1)) > 0
+                 ORDER BY created_at DESC LIMIT $2) t
+           CROSS JOIN LATERAL (
+               SELECT coalesce(sum(cost_inr), 0) AS spent_inr,
+                      coalesce(sum(total_tokens), 0)::bigint AS spent_tokens
+               FROM traces
+               WHERE team_id = t.id
+                 AND month = to_char(now() AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')
+           ) used ORDER BY t.created_at DESC""",
+        search, limit,
+    )
+    return [dict(row) for row in rows]
 
 
 @router.patch("/teams/{team_id}")
-async def update_team(team_id: UUID, body: TeamPatch, pool: Pool) -> dict:
+async def update_team(
+    team_id: UUID, body: TeamPatch, pool: Pool, role: CurrentRole, request: Request
+) -> dict:
+    await _may_edit(role, pool, team_id)
     changes = body.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(400, "Nothing to change")
+    if "budget_inr" in changes:
+        _check_judge_budget(role, body.budget_inr, request)
     # Column names come from TeamPatch's own fields, never from the caller.
     columns = ", ".join(f"{name} = ${i}" for i, name in enumerate(changes, start=2))
     row = await pool.fetchrow(
@@ -130,7 +158,8 @@ async def cache_hit_rates(pool: Pool, hours: Annotated[int, Query(ge=1, le=8760)
 
 
 @router.post("/teams/{team_id}/keys", status_code=201)
-async def create_key(team_id: UUID, body: KeyIn, pool: Pool) -> dict:
+async def create_key(team_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
+    await _may_edit(role, pool, team_id)
     try:
         key_id, api_key = await teams.create_key(pool, team_id, body.rpm)
     except asyncpg.ForeignKeyViolationError:
@@ -149,7 +178,8 @@ async def list_keys(team_id: UUID, pool: Pool) -> list[dict]:
 
 
 @router.patch("/keys/{key_id}")
-async def update_key(key_id: UUID, body: KeyIn, pool: Pool) -> dict:
+async def update_key(key_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
+    await _may_edit(role, pool, await _team_of(pool, key_id))
     row = await pool.fetchrow(
         "UPDATE api_keys SET rpm = $2 WHERE id = $1 RETURNING id, hint, rpm, revoked_at",
         key_id, body.rpm,
@@ -158,13 +188,18 @@ async def update_key(key_id: UUID, body: KeyIn, pool: Pool) -> dict:
 
 
 @router.delete("/keys/{key_id}")
-async def revoke_key(key_id: UUID, pool: Pool) -> dict:
+async def revoke_key(key_id: UUID, pool: Pool, role: CurrentRole) -> dict:
+    await _may_edit(role, pool, await _team_of(pool, key_id))
     row = await pool.fetchrow(
         """UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
            RETURNING id, hint, rpm, revoked_at""",
         key_id,
     )
     return dict(_found(row))
+
+
+async def _team_of(pool: asyncpg.Pool, key_id: UUID) -> UUID | None:
+    return await pool.fetchval("SELECT team_id FROM api_keys WHERE id = $1", key_id)
 
 
 def _found(row: asyncpg.Record | None) -> asyncpg.Record:
@@ -179,12 +214,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.admin_token = settings.admin_token.get_secret_value()
+        app.state.accounts = Accounts(settings)
+        app.state.judge_max_budget_inr = settings.judge_max_budget_inr
         app.state.pool = await db.connect(settings.database_url)
         yield
         await app.state.pool.close()
 
     app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan)
     app.add_middleware(RequestLogMiddleware)
+    app.include_router(auth.router)
+    app.include_router(observability.router)
     app.include_router(router)
+
+    @app.middleware("http")
+    async def protect_pages(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.url.path not in ("/docs", "/redoc"):  # these load scripts from a CDN
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; frame-ancestors 'none'")
+        return response
+
+    # Last, because it answers every path that nothing above has claimed.
+    if settings.ui_dir.is_dir():
+        app.mount("/", StaticFiles(directory=settings.ui_dir, html=True))
+    else:
+        logger.warning("admin UI not built: run npm install and npm run build in admin-ui")
     return app

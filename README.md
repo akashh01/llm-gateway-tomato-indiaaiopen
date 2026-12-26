@@ -2,25 +2,28 @@
 
 An OpenAI-compatible LLM gateway in front of OpenAI, Gemini and Groq. Built in iterations; so
 far: streaming and tool calls, team API keys, routing policies, fallback with a circuit breaker,
-rate limits, token and ₹ budgets, guardrails, a semantic cache, and a trace per request.
+rate limits, token and ₹ budgets, guardrails, a semantic cache, a trace per request, and an admin UI with a dashboard.
 
 ## Run
 
 Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 1. Copy `.env.example` to `.env` and add your provider keys. Fallback needs at least two.
+   For the admin UI, also choose an `ADMIN_PASSWORD`.
 2. `docker compose up -d --wait` starts Postgres and Redis.
-3. `uv run python scripts/dev.py` starts all three services:
+3. Build the admin UI, once and after changing it. Needs [Node](https://nodejs.org) 22 or newer:
+   `cd admin-ui`, `npm ci`, `npm run build`, `cd ..`
+4. `uv run python scripts/dev.py` starts all three services:
 
 | Service | Where | Job |
 |---|---|---|
 | Gateway | `127.0.0.1:8000` | Serves `/v1/chat/completions` |
-| Control plane | `127.0.0.1:8001/docs` | Manages teams, keys, budgets and policies |
+| Control plane | `127.0.0.1:8001` | The admin UI, and its API (documented at `/docs`) |
 | Trace worker | | Moves traces from the queue into Postgres |
 
-If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 3.
+If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 4.
 
-Then create a team through the control plane, or in one step with the test hook:
+Then create a team in the admin UI, or in one step with the test hook:
 
     curl -X POST http://127.0.0.1:8000/api/eval/team
 
@@ -107,6 +110,27 @@ circuit breaker, so a test cannot disturb other teams.
 Every log line carries the request id, which callers also get back as `x-request-id`. It is the
 key of the request's row in the `traces` table. Message content, tool arguments and keys are never
 logged or traced. The cache does store questions and answers, until they expire.
+
+## Admin UI
+
+A small React app in `admin-ui/`, served by the control plane as plain files, so the UI and its
+API share one address. It has three pages: a dashboard (p50 and p95 latency, error rate, spend and
+cache hit rate, in total and by team), the trace of every request, and teams with their keys,
+budgets and policies.
+
+| Login | Can do |
+|---|---|
+| `admin` (`ADMIN_PASSWORD`) | Everything |
+| `judge` (`JUDGE_PASSWORD`) | See everything. Create teams with a budget of up to ₹50, and change only the teams made with this login |
+
+- The server enforces these limits, not just the buttons. An account without a password is off.
+- A login is a signed cookie that lasts 12 hours. Page scripts cannot read it, and changing the
+  password ends it. After 10 wrong passwords in a minute, that account has to wait.
+- Scripts can send `Authorization: Bearer <ADMIN_TOKEN>` instead, which counts as `admin`.
+- **Latency** covers successful requests that reached a provider, because cache hits would make
+  providers look faster. **Errors** are 5xx and broken streams, as a share of the requests that
+  were let in. Limits, blocked topics and invalid requests are counted apart, as **refused**.
+- To work on the UI, run `npm run dev` in `admin-ui/` next to `scripts/dev.py`.
 
 ## Add or change a provider
 

@@ -26,7 +26,8 @@ async def create_team(request: Request, body: EvalTeam | None = None) -> dict:
         budget = Decimal(str(settings.eval_default_budget_inr))
     async with request.app.state.pool.acquire() as connection, connection.transaction():
         team = await teams.create_team(
-            connection, "eval", budget_inr=budget, blocked_topics=body.blocked_topics)
+            connection, "eval", budget_inr=budget, blocked_topics=body.blocked_topics,
+            created_by="eval")
         _, api_key = await teams.create_key(connection, team["id"], body.rpm)
     return {"api_key": api_key}
 

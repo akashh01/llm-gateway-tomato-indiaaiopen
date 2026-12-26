@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,8 +15,14 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://tomato:tomato@127.0.0.1:5432/tomato"
     redis_url: str = "redis://127.0.0.1:6379/0"
 
-    # Empty means the admin API refuses every request.
+    # Logins for the admin page. An account with an empty password does not exist.
+    admin_password: SecretStr = SecretStr("")
+    # The test login that is published in the README. See control/auth.py for its limits.
+    judge_password: SecretStr = SecretStr("")
+    judge_max_budget_inr: float = 50.0
+    # For scripts: Authorization: Bearer <token> has the rights of `admin`.
     admin_token: SecretStr = SecretStr("")
+    ui_dir: Path = Path("admin-ui/dist")
 
     # /api/eval/* lets anyone create a team, so it is off unless asked for. Teams it
     # creates without a budget get this one, which limits what a stranger can spend.
