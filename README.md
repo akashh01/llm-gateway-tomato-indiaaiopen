@@ -35,8 +35,17 @@ Then ask something. Use the same address with `/v1` as `base_url` in any OpenAI 
 
 - Add `-i` to see which provider answered, and `-H "X-Tomato-Chaos: fail-provider=groq"` to watch it
   switch to another one.
-- For the admin UI, open the live address and log in as `support` or `restaurants`. The passwords come
-  with the submission, not with this public repository. [What each login can do](#admin-ui).
+- For the admin UI, open the live address and use one of these test logins.
+  [What each login can do](#admin-ui).
+
+  | Username | Password | Sees |
+  |---|---|---|
+  | `admin` | `Alpharomereo123` | Every team, including those made with `/api/eval/team` |
+  | `support` | `Messi@2022` | Only Customer Support, with the refund agent |
+  | `restaurants` | `Neymer@2023` | Only Restaurant Partners |
+
+  `admin` can change everything on this shared demo, so please leave the example teams' budgets and keys
+  as they are.
 - The site runs on a free host. If nobody has used it for 15 minutes, the first request can take
   about a minute.
 
