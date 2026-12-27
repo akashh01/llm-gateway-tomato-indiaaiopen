@@ -13,6 +13,8 @@ class Settings(BaseSettings):
 
     # Defaults match docker-compose.yml.
     database_url: str = "postgresql://tomato:tomato@127.0.0.1:5432/tomato"
+    # The gateway, control plane and each of the two workers open up to this many connections.
+    db_pool_size: int = 10
     redis_url: str = "redis://127.0.0.1:6379/0"
 
     # Logins for the admin page. An account with an empty password does not exist.

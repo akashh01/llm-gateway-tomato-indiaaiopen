@@ -46,7 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         timeout = httpx.Timeout(settings.read_timeout_s, connect=settings.connect_timeout_s)
         limits = httpx.Limits(max_connections=500, max_keepalive_connections=100)
-        pool = await db.connect(settings.database_url)
+        pool = await db.connect(settings.database_url, settings.db_pool_size)
         redis = streams.connect(settings.redis_url)
         traces = TracePublisher(redis)
         async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
@@ -96,6 +96,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logger.warning("invalid request field=%r problem=%s", where, problem["type"])
         error = InvalidRequest(f"{where}: {problem['msg']}" if where else problem["msg"])
         return JSONResponse(error.body(), status_code=error.status)
+
+    @app.api_route("/healthz", methods=["GET", "HEAD"])
+    async def healthy() -> dict:
+        """For the host and uptime monitors. It leaves Postgres and Redis alone on purpose: if
+        one is down, restarting this server would not help."""
+        return {"status": "ok"}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(

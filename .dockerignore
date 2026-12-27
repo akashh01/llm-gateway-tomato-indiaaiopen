@@ -1,0 +1,9 @@
+**
+!admin-ui
+admin-ui/node_modules
+admin-ui/dist
+!src
+**/__pycache__
+!pyproject.toml
+!uv.lock
+!README.md

@@ -51,7 +51,7 @@ Entry = tuple[str, dict[str, str]]
 
 
 async def run(settings: Settings) -> None:
-    pool = await db.connect(settings.database_url)
+    pool = await db.connect(settings.database_url, settings.db_pool_size)
     redis = streams.connect(settings.redis_url, timeout_s=5)
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     logger.info("trace worker started consumer=%s", consumer)

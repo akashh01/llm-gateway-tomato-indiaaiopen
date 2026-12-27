@@ -46,7 +46,7 @@ class RunFailed(Exception):
 
 
 async def run(settings: Settings) -> None:
-    pool = await db.connect(settings.database_url)
+    pool = await db.connect(settings.database_url, settings.db_pool_size)
     logger.info("eval worker started")
     try:
         async with (httpx.AsyncClient(base_url=settings.gateway_url, timeout=120) as client,

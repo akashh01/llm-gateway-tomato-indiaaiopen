@@ -1,0 +1,34 @@
+# Free hosting on Render: the platform in one container, and Redis. Postgres is on Supabase.
+# Render asks for the values marked "sync: false" when you create the Blueprint.
+services:
+  - type: web
+    name: tomato-ai-platform
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL # Supabase: Connect > Session pooler
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: JUDGE_PASSWORD
+        sync: false
+      - key: REDIS_URL
+        fromService: {type: keyvalue, name: tomato-redis, property: connectionString}
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: DB_POOL_SIZE # four pools; Supabase's free pooler allows about 15 connections
+        value: "3"
+
+  - type: keyvalue
+    name: tomato-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction # dropping a budget counter would be worse than an error
+    ipAllowList: [] # reachable only from the web service

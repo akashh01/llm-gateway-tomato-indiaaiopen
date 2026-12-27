@@ -199,7 +199,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.accounts = Accounts(settings)
         app.state.judge_max_budget_inr = settings.judge_max_budget_inr
-        app.state.pool = await db.connect(settings.database_url)
+        app.state.pool = await db.connect(settings.database_url, settings.db_pool_size)
         app.state.agent = await agent.start(settings, app.state.pool)
         yield
         await app.state.agent.close()
