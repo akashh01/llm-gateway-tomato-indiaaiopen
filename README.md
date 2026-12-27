@@ -1,9 +1,63 @@
 # Tomato AI Platform
 
-An OpenAI-compatible LLM gateway in front of OpenAI, Gemini and Groq. Built in iterations; so
-far: streaming and tool calls, team API keys, routing policies, fallback with a circuit breaker,
-rate limits, token and ₹ budgets, guardrails, a semantic cache, a prompt registry with evals, a
-trace per request, an admin UI with a dashboard, and a refund agent that runs on all of it.
+One OpenAI-compatible gateway that all of Tomato's teams use to reach language models. It checks each
+team's key, limits and budget, hides personal data, picks a model, switches to another provider when
+one fails, and records what every request cost. A refund agent runs on top of it as an example app.
+
+**Live:** https://tomato-ai-platform-e3sj.onrender.com
+
+**Design, data model and trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
+
+```mermaid
+flowchart LR
+    app[Team apps] --> gw[Gateway]
+    agent[Refund agent] --> gw
+    evals[Eval worker] --> gw
+    gw --> prov[OpenAI, Gemini, Groq]
+    gw <-->|limits, budgets| redis[(Redis)]
+    gw <-->|keys, prompts, cache| pg[(Postgres)]
+    redis -.->|traces| tw[Trace worker] -.-> pg
+    ui[Admin UI] --> cp[Control plane] <--> pg
+```
+
+## Try the live site
+
+Create a team and get its key. All fields in the body are optional:
+
+    curl -X POST https://tomato-ai-platform-e3sj.onrender.com/api/eval/team \
+      -H "Content-Type: application/json" -d '{"rpm": 20, "budget_inr": 10}'
+
+Then ask something. Use the same address with `/v1` as `base_url` in any OpenAI client:
+
+    curl https://tomato-ai-platform-e3sj.onrender.com/v1/chat/completions \
+      -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \
+      -d '{"model": "auto", "messages": [{"role": "user", "content": "Why is the sky blue?"}]}'
+
+- Add `-i` to see which provider answered, and `-H "X-Tomato-Chaos: fail-provider=groq"` to watch it
+  switch to another one.
+- For the admin UI, open the live address and log in as `support` or `restaurants`. The passwords come
+  with the submission, not with this public repository. [What each login can do](#admin-ui).
+- The site runs on a free host. If nobody has used it for 15 minutes, the first request can take
+  about a minute.
+
+## Feature status
+
+| Feature | Status |
+|---|---|
+| OpenAI-compatible gateway: streaming, tool calls, team keys | Done |
+| Routing by policy, retries, fallback, circuit breaker, chaos header | Done |
+| Rate limits per key, monthly ₹ and token budgets per team | Done |
+| Semantic cache | Done |
+| Guardrails: personal data, blocked topics, JSON schema with one repair | Done |
+| Prompt registry with versions, and evals | Done |
+| Traces, and a dashboard with latency, errors, spend and cache hits | Done |
+| Refund agent (LangGraph) | Done |
+| Admin UI for teams, keys, budgets and policies | Done. [Only two teams have a login](#known-limitation-only-two-teams-can-log-in) |
+| Deployment | Done, on free hosting |
+| Load test | Not done, so there are no performance numbers here |
+| Shadow traffic, MCP server, A/B routing, personal data in Hindi | Not built |
+
+The live site uses Gemini and Groq. It has no OpenAI key.
 
 ## Run
 
@@ -24,11 +78,27 @@ Needs [uv](https://docs.astral.sh/uv/) and Docker.
 
 If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 4.
 
-Then create a team in the admin UI, or in one step with the test hook:
+Then create a team in the admin UI, or in one step with the test hook, which needs
+`EVAL_HOOKS_ENABLED=true` in `.env`:
 
     curl -X POST http://127.0.0.1:8000/api/eval/team
 
 Point any OpenAI client at `http://127.0.0.1:8000/v1` with the key you get back.
+
+## Deploy for free
+
+The gateway, control plane and workers can also run as one process behind one address
+(`src/tomato/server.py`), which is what the `Dockerfile` starts. `render.yaml` describes it for
+[Render](https://render.com) with a free Redis; Postgres is on [Supabase](https://supabase.com).
+
+1. Supabase: create a project, switch off its Data API, and copy **Connect > Session pooler**.
+   Render cannot reach the direct address, because that is IPv6 only.
+2. Render: **New > Blueprint**, choose this repository, and fill in the values it asks for.
+3. Have an uptime monitor call `/healthz` every 10 minutes. A free Render service sleeps after 15
+   minutes without a request, and then takes about a minute to wake.
+
+Free Redis forgets everything when it restarts. Budgets are then counted again from the traces in
+Postgres; rate-limit windows start afresh and traces not yet saved are lost.
 
 ## Choosing a model
 
@@ -113,7 +183,7 @@ case to up to two versions on up to two models, and shows accuracy, average late
 
 An example app in `src/tomato/agent/`: a customer asks for a refund, and the agent looks up mock
 orders, refunds, or passes the case to a person. It is a LangGraph graph with two nodes, `model` and
-`tools`. It reaches models only through the gateway, as the team *Refund Support*, and its
+`tools`. It reaches models only through the gateway, as the team *Customer Support*, and its
 instructions are the registry prompt `refund-agent`.
 
 - The rules about money are in code (`orders.py`), not in the prompt: one refund per order, at most
@@ -167,8 +237,11 @@ policies, prompts, evals, and the refund agent.
 | Login | Can do |
 |---|---|
 | `admin` (`ADMIN_PASSWORD`) | Everything |
-| `judge` (`JUDGE_PASSWORD`) | See everything. Create teams with a budget of up to ₹50, and change only the teams made with this login, with their prompts and evals. Chat with the refund agent |
+| `support` (`SUPPORT_PASSWORD`) | The team *Customer Support*: its own dashboard, traces, API keys, prompts and evals, and the refund agent |
+| `restaurants` (`RESTAURANTS_PASSWORD`) | The same for the team *Restaurant Partners*, without the refund agent |
 
+- Teams cannot see each other. Only the admin creates teams and sets budgets, blocked topics and
+  routing.
 - The server enforces these limits, not just the buttons. An account without a password is off.
 - A login is a signed cookie that lasts 12 hours. Page scripts cannot read it, and changing the
   password ends it. After 10 wrong passwords in a minute, that account has to wait.
@@ -177,6 +250,18 @@ policies, prompts, evals, and the refund agent.
   providers look faster. **Errors** are 5xx and broken streams, as a share of the requests that
   were let in. Limits, blocked topics and invalid requests are counted apart, as **refused**.
 - To work on the UI, run `npm run dev` in `admin-ui/` next to `scripts/dev.py`.
+
+### Known limitation: only two teams can log in
+
+There are three fixed logins: `admin`, and one each for two example teams. Every other team, made in
+the admin UI or with `/api/eval/team`, gets API keys but no login. Its limits, traces and spend work
+the same, but only `admin` can look at them.
+
+- **Why:** the two logins show that teams are kept apart. User management was left out for time.
+- **To see your own requests as a team:** log in as `restaurants`, create a key under **My team > API
+  keys**, send requests with it, and open **Traces**.
+- **Next step:** user accounts that belong to teams and have roles, with single sign-on. The server
+  already checks every admin request against the user's team, so only the login itself would change.
 
 ## Add or change a provider
 
@@ -188,3 +273,22 @@ and error handling is in `base.py`; a provider can override any of it.
     uv run pytest                          # fake providers; needs docker compose up
     uv run python scripts/live_check.py    # real providers; needs scripts/dev.py running
     uv run python scripts/live_features.py # guardrails and cache; wait a minute in between
+
+## AI usage log
+
+Built by one person with Claude Code (Claude Opus) as the coding assistant. Claude wrote most of the
+code, tests and documentation. I set the scope and order of work, chose between the options it
+offered, tested the results and asked for changes. Two commits carry Claude as their author; it also
+helped with the others.
+
+| Part | What Claude did | What I decided |
+|---|---|---|
+| Gateway, routing, limits | Wrote the code and tests | One repository, built in small steps with the gateway first; the providers |
+| Cache and guardrails | Proposed the design, measured similarity on 20 question pairs | Patterns instead of a model for personal data, and to cover email and PAN too |
+| Admin UI | Wrote two versions | React, a login instead of a public page, the redesign |
+| Prompts, evals, agent | Wrote the code, prompts and example data | LangGraph for the agent; prompts belong to teams |
+| Deployment | Wrote the container and host settings, checked the live API | Render with Supabase |
+| Logins | Proposed team logins and built them | Real teams instead of one vague test login; to leave out user accounts and document that |
+
+The platform itself also uses models: to answer requests, to check blocked topics, and to confirm that
+two questions are the same before reusing an answer.
