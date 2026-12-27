@@ -19,9 +19,9 @@ class Settings(BaseSettings):
 
     # Logins for the admin page. An account with an empty password does not exist.
     admin_password: SecretStr = SecretStr("")
-    # The test login that is published in the README. See control/auth.py for its limits.
-    judge_password: SecretStr = SecretStr("")
-    judge_max_budget_inr: float = 50.0
+    # Logins of the two example teams, which see only their own team. See shared/demo.py.
+    support_password: SecretStr = SecretStr("")
+    restaurants_password: SecretStr = SecretStr("")
     # For scripts: Authorization: Bearer <token> has the rights of `admin`.
     admin_token: SecretStr = SecretStr("")
     ui_dir: Path = Path("admin-ui/dist")

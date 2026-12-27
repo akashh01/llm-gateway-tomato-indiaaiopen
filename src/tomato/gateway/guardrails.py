@@ -13,7 +13,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from tomato.gateway.errors import GatewayError, GuardrailUnavailable, InvalidRequest, TopicBlocked
-from tomato.gateway.small_model import Bill, SmallModel
+from tomato.gateway.small_model import Record, SmallModel
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ class TopicPolicy:
         self._verdicts: dict[tuple, bool] = {}
 
     async def check(
-        self, topics: tuple[str, ...], messages: list[dict], chaos: set[str], bill: Bill,
+        self, topics: tuple[str, ...], messages: list[dict], chaos: set[str], record: Record,
         also: str = "",
     ) -> None:
         """Raises TopicBlocked, or GuardrailUnavailable if we cannot tell.
@@ -54,24 +54,25 @@ class TopicPolicy:
         # An agent sends the same user message again after each tool call.
         key = (topics, *texts)
         if key not in self._verdicts:
-            blocked = await self._ask(topics, texts, chaos, bill)
+            blocked = await self._ask(topics, texts, chaos, record)
             if len(self._verdicts) >= MAX_REMEMBERED:
                 self._verdicts.clear()
             self._verdicts[key] = blocked
         if self._verdicts[key]:
             self._refuse("model")
 
-    async def _ask(self, topics, texts, chaos, bill) -> bool:
+    async def _ask(self, topics, texts, chaos, record) -> bool:
         question = json.dumps({"blocked_topics": topics, "messages": texts}, ensure_ascii=False)
         try:
-            answer = await self._model.ask(_TOPIC_INSTRUCTIONS, question, chaos, bill)
+            answer = await self._model.ask(
+                "blocked topics", _TOPIC_INSTRUCTIONS, question, chaos, record)
         except GatewayError as exc:
             logger.error("topic check failed code=%s", exc.code)
-            answer = ""
-        if answer not in ("YES", "NO"):
+            answer = None
+        if answer is None:
             # Letting it through would mean that an outage switches the policy off.
             raise GuardrailUnavailable("The topic policy could not be checked. Try again shortly.")
-        return answer == "YES"
+        return answer
 
     @staticmethod
     def _refuse(found_by: str) -> None:

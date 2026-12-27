@@ -36,7 +36,7 @@ COLUMNS = [
     "provider", "model", "stream", "status", "outcome", "fallback", "attempts", "prompt_tokens",
     "completion_tokens", "total_tokens", "cost_inr", "usage_estimated", "first_token_ms",
     "latency_ms", "redactions", "output_repaired", "cache", "cache_similarity",
-    "prompt", "prompt_version", "run_id",
+    "prompt", "prompt_version", "run_id", "checks",
 ]
 INSERT = f"""INSERT INTO traces ({", ".join(COLUMNS)})
              VALUES ({", ".join(f"${i}" for i in range(1, len(COLUMNS) + 1))})

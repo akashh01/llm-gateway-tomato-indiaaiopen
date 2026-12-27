@@ -22,40 +22,45 @@ function readAddress() {
 }
 
 export default function App() {
-  const [role, setRole] = useState(undefined); // undefined: not known yet, null: logged out
+  const [user, setUser] = useState(undefined); // undefined: not known yet, null: logged out
   const [address, setAddress] = useState(readAddress);
 
   useEffect(() => {
-    setOnLoggedOut(() => setRole(null));
-    api("/me").then((me) => setRole(me.role)).catch(() => setRole(null));
+    setOnLoggedOut(() => setUser(null));
+    api("/me").then(setUser).catch(() => setUser(null));
     const onChange = () => setAddress(readAddress());
     window.addEventListener("hashchange", onChange);
     return () => window.removeEventListener("hashchange", onChange);
   }, []);
 
-  if (role === undefined) return null;
-  if (role === null) return <Login onLogin={setRole} />;
+  if (user === undefined) return null;
+  if (user === null) return <Login onLogin={setUser} />;
 
-  const Page = PAGES[address.page];
-  const logOut = () => api("/logout", { method: "POST" }).finally(() => setRole(null));
+  // The refund agent is Customer Support's own app.
+  const pages = Object.keys(PAGES).filter(
+    (name) => name !== "agent" || user.is_admin || user.username === "support");
+  const page = pages.includes(address.page) ? address.page : "dashboard";
+  const Page = PAGES[page];
+  const titles = user.is_admin ? TITLES : { ...TITLES, teams: "My team" };
+  const logOut = () => api("/logout", { method: "POST" }).finally(() => setUser(null));
   return (
     <div className="shell">
       <aside>
         <div className="brand"><img src="/icon.svg" alt="" />Tomato AI</div>
         <nav>
-          {Object.keys(PAGES).map((name) => (
-            <a key={name} href={`#${name}`} aria-current={name === address.page ? "page" : undefined}>
-              <Icon name={name} />{TITLES[name] ?? name}
+          {pages.map((name) => (
+            <a key={name} href={`#${name}`} aria-current={name === page ? "page" : undefined}>
+              <Icon name={name} />{titles[name] ?? name}
             </a>
           ))}
         </nav>
         <div className="account">
-          <span>Logged in as <b>{role}</b></span>
+          <span>Logged in as <b>{user.username}</b></span>
           <button className="ghost" onClick={logOut}><Icon name="logout" />Log out</button>
         </div>
       </aside>
       <main>
-        <Page key={`${address.teamId} ${address.runId}`} role={role} teamId={address.teamId}
+        <Page key={`${address.teamId} ${address.runId}`} user={user} teamId={address.teamId}
           runId={address.runId} />
       </main>
     </div>

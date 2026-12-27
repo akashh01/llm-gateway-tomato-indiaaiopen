@@ -14,13 +14,12 @@ function Budget({ team }) {
   return <>{text}<Meter share={share} color={share >= 0.9 ? "red" : "blue"} label={text} /></>;
 }
 
-export default function Teams({ role }) {
+export default function Teams({ user }) {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState(null); // a team's id, or "new"
   const [tab, setTab] = useState("settings");
   const { data: teams, error, reload } = useApi(`/teams?search=${encodeURIComponent(search)}`);
   const team = teams?.find((t) => t.id === selected);
-  const mayEdit = role === "admin" || !team || team.created_by === "judge";
 
   function show(id) {
     setSelected(id);
@@ -39,23 +38,21 @@ export default function Teams({ role }) {
     <>
       <div className="page-head">
         <div>
-          <h1>Teams</h1>
+          <h1>{user.is_admin ? "Teams" : "My team"}</h1>
           <p className="muted">Budgets, routing, guardrails and API keys</p>
         </div>
-        <button className="primary" onClick={() => show("new")}><Icon name="plus" />New team</button>
+        {user.is_admin && (
+          <button className="primary" onClick={() => show("new")}><Icon name="plus" />New team</button>
+        )}
       </div>
-      {role === "judge" && (
-        <p className="notice">
-          This is the test login. You can create teams with a budget of up to ₹50, and change the
-          teams made with it.
-        </p>
-      )}
       {error && <p className="error" role="alert">{error}</p>}
-      <label className="search">
-        <Icon name="search" />
-        <input type="search" aria-label="Search by name" placeholder="Search by name"
-          value={search} onChange={(e) => setSearch(e.target.value)} />
-      </label>
+      {user.is_admin && (
+        <label className="search">
+          <Icon name="search" />
+          <input type="search" aria-label="Search by name" placeholder="Search by name"
+            value={search} onChange={(e) => setSearch(e.target.value)} />
+        </label>
+      )}
       <div className="card scroll">
         <table className="clickable">
           <thead>
@@ -94,7 +91,6 @@ export default function Teams({ role }) {
       {(team || selected === "new") && (
         <Drawer title={team ? team.name : "New team"} onClose={() => setSelected(null)}
           subtitle={team ? team.id : "You can create its API keys next"}>
-          {!mayEdit && <p className="notice">The test login can only view this team.</p>}
           {team && (
             <div className="segments" role="group" aria-label="Section">
               {["settings", "keys"].map((name) => (
@@ -106,9 +102,12 @@ export default function Teams({ role }) {
           )}
           {/* Hidden, not removed, so that changing tabs keeps what was typed. */}
           <div key={selected} hidden={tab !== "settings"}>
-            <TeamForm team={team} role={role} disabled={!mayEdit} onSave={save} />
+            {!user.is_admin && (
+              <p className="notice">Only the admin can change these. You can manage your API keys.</p>
+            )}
+            <TeamForm team={team} disabled={!user.is_admin} onSave={save} />
           </div>
-          {team && <div hidden={tab !== "keys"}><Keys teamId={team.id} disabled={!mayEdit} /></div>}
+          {team && <div hidden={tab !== "keys"}><Keys teamId={team.id} user={user} /></div>}
         </Drawer>
       )}
     </>

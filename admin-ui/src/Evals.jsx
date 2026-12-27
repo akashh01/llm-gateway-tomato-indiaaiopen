@@ -4,7 +4,7 @@ import { Meter } from "./Charts.jsx";
 import Drawer from "./Drawer.jsx";
 import { duration, percent, rupees, shortTime } from "./format.js";
 import Icon from "./Icon.jsx";
-import TeamPicker, { mayEdit } from "./TeamPicker.jsx";
+import TeamPicker from "./TeamPicker.jsx";
 
 const unfinished = (run) => run.status === "queued" || run.status === "running";
 const KIND = { done: "good", failed: "bad" };
@@ -116,7 +116,7 @@ function Choices({ legend, name, options }) {
   );
 }
 
-function NewRun({ role, onStarted }) {
+function NewRun({ onStarted }) {
   const [team, setTeam] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState(null);
@@ -152,7 +152,7 @@ function NewRun({ role, onStarted }) {
 
   return (
     <form className="form" onSubmit={submit}>
-      <TeamPicker role={role} value={team} onChange={(id) => { setTeam(id); setName(""); }} />
+      <TeamPicker value={team} onChange={(id) => { setTeam(id); setName(""); }} />
       <label>
         Prompt
         <select required value={name} onChange={(e) => setName(e.target.value)}>
@@ -190,8 +190,7 @@ function NewRun({ role, onStarted }) {
   );
 }
 
-function Dataset({ dataset, role, onSaved }) {
-  const editable = !dataset || mayEdit(role, dataset);
+function Dataset({ dataset, onSaved }) {
   const [error, setError] = useState(null);
 
   async function submit(event) {
@@ -212,7 +211,7 @@ function Dataset({ dataset, role, onSaved }) {
   }
   return (
     <form className="form" onSubmit={submit}>
-      {!dataset && <TeamPicker role={role} />}
+      {!dataset && <TeamPicker />}
       {!dataset && (
         <label>
           Name
@@ -222,16 +221,16 @@ function Dataset({ dataset, role, onSaved }) {
       )}
       <label>
         Cases as JSON: the prompt&apos;s variables, the user&apos;s message and the right answer
-        <textarea name="cases" rows="24" required readOnly={!editable} spellCheck="false"
+        <textarea name="cases" rows="24" required spellCheck="false"
           defaultValue={JSON.stringify(dataset?.cases ?? EXAMPLE, null, 2)} />
       </label>
       {error && <p className="error" role="alert">{error}</p>}
-      {editable && <button className="primary">Save dataset</button>}
+      <button className="primary">Save dataset</button>
     </form>
   );
 }
 
-export default function Evals({ role }) {
+export default function Evals() {
   const { data: runs, error, reload } = useApi("/evals");
   const { data: datasets, reload: reloadDatasets } = useApi("/datasets");
   const [open, setOpen] = useState(null); // { run }, { dataset }, or { form: "run" | "dataset" }
@@ -306,13 +305,12 @@ export default function Evals({ role }) {
       )}
       {open?.form === "run" && (
         <Drawer title="New run" onClose={close}>
-          <NewRun role={role} onStarted={(id) => { reload(); setOpen({ run: id }); }} />
+          <NewRun onStarted={(id) => { reload(); setOpen({ run: id }); }} />
         </Drawer>
       )}
       {(open?.dataset || open?.form === "dataset") && (
         <Drawer title={open.dataset?.name ?? "New dataset"} subtitle={open.dataset?.team} onClose={close}>
-          <Dataset dataset={open.dataset} role={role}
-            onSaved={() => { reloadDatasets(); close(); }} />
+          <Dataset dataset={open.dataset} onSaved={() => { reloadDatasets(); close(); }} />
         </Drawer>
       )}
     </>

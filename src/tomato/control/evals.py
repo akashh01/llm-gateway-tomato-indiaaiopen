@@ -7,12 +7,12 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from tomato.control.access import Pool, found, may_edit
-from tomato.control.auth import CurrentRole, current_role
+from tomato.control.access import Pool, check_team, found
+from tomato.control.auth import CurrentUser, current_user
 from tomato.control.prompts import Name
 from tomato.gateway.catalog import MODELS
 
-router = APIRouter(prefix="/admin", dependencies=[Depends(current_role)])
+router = APIRouter(prefix="/admin", dependencies=[Depends(current_user)])
 
 MAX_WAITING = 3  # unfinished runs per team
 
@@ -56,16 +56,17 @@ async def list_models(request: Request) -> list[dict]:
 
 
 @router.get("/datasets")
-async def list_datasets(pool: Pool) -> list[dict]:
+async def list_datasets(pool: Pool, user: CurrentUser) -> list[dict]:
     rows = await pool.fetch(
-        """SELECT d.*, t.name AS team, t.created_by AS team_created_by
-           FROM datasets d JOIN teams t ON t.id = d.team_id ORDER BY d.created_at DESC LIMIT 500""")
+        """SELECT d.*, t.name AS team FROM datasets d JOIN teams t ON t.id = d.team_id
+           WHERE $1::uuid IS NULL OR d.team_id = $1
+           ORDER BY d.created_at DESC LIMIT 500""", user.team_id)
     return [dict(row) for row in rows]
 
 
 @router.post("/teams/{team_id}/datasets", status_code=201)
-async def create_dataset(team_id: UUID, body: DatasetIn, pool: Pool, role: CurrentRole) -> dict:
-    await may_edit(role, pool, team_id)
+async def create_dataset(team_id: UUID, body: DatasetIn, pool: Pool, user: CurrentUser) -> dict:
+    check_team(user, team_id)
     try:
         return dict(await pool.fetchrow(
             "INSERT INTO datasets (team_id, name, cases) VALUES ($1, $2, $3) RETURNING *",
@@ -77,8 +78,8 @@ async def create_dataset(team_id: UUID, body: DatasetIn, pool: Pool, role: Curre
 
 
 @router.put("/datasets/{dataset_id}")
-async def replace_cases(dataset_id: UUID, body: CasesIn, pool: Pool, role: CurrentRole) -> dict:
-    await may_edit(role, pool, await pool.fetchval(
+async def replace_cases(dataset_id: UUID, body: CasesIn, pool: Pool, user: CurrentUser) -> dict:
+    check_team(user, await pool.fetchval(
         "SELECT team_id FROM datasets WHERE id = $1", dataset_id))
     return dict(found(await pool.fetchrow(
         "UPDATE datasets SET cases = $2 WHERE id = $1 RETURNING *",
@@ -87,9 +88,9 @@ async def replace_cases(dataset_id: UUID, body: CasesIn, pool: Pool, role: Curre
 
 @router.post("/teams/{team_id}/evals", status_code=201)
 async def start_run(
-    team_id: UUID, body: RunIn, pool: Pool, role: CurrentRole, request: Request
+    team_id: UUID, body: RunIn, pool: Pool, user: CurrentUser, request: Request
 ) -> dict:
-    await may_edit(role, pool, team_id)
+    check_team(user, team_id)
     ready = {model["name"] for model in await list_models(request) if model["ready"]}
     if unknown := set(body.models) - ready:
         raise HTTPException(400, f"No provider key for: {', '.join(sorted(unknown))}")
@@ -133,16 +134,18 @@ _RUN = """SELECT e.id, e.team_id, t.name AS team, e.prompt, e.versions, e.models
 
 
 @router.get("/evals")
-async def list_runs(pool: Pool) -> list[dict]:
-    runs = await pool.fetch(f"{_RUN} ORDER BY e.created_at DESC LIMIT 50")
+async def list_runs(pool: Pool, user: CurrentUser) -> list[dict]:
+    runs = await pool.fetch(f"""{_RUN} WHERE $1::uuid IS NULL OR e.team_id = $1
+            ORDER BY e.created_at DESC LIMIT 50""", user.team_id)
     summary = await pool.fetch(_SUMMARY, [run["id"] for run in runs])
     return [dict(run) | {"summary": [dict(s) for s in summary if s["run_id"] == run["id"]]}
             for run in runs]
 
 
 @router.get("/evals/{run_id}")
-async def show_run(run_id: UUID, pool: Pool) -> dict:
+async def show_run(run_id: UUID, pool: Pool, user: CurrentUser) -> dict:
     run = found(await pool.fetchrow(f"{_RUN} WHERE e.id = $1", run_id))
+    check_team(user, run["team_id"])
     results = await pool.fetch(
         """SELECT e.version, e.model, e.case_no, c.value ->> 'input' AS input,
                   c.value -> 'variables' AS variables, c.value ->> 'expected' AS expected,

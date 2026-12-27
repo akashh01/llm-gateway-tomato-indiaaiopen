@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -45,7 +47,12 @@ def test_similar_question_is_confirmed_once(cached, fake):
     fake.small_answer = "YES"
     status, _, raw = ask(cached, SIMILAR)
     assert status == "hit" and len(fake.requests) == 1
-    assert trace_of(raw)["cache_similarity"] == pytest.approx(0.95, abs=0.001)
+    trace = trace_of(raw)
+    assert trace["cache_similarity"] == pytest.approx(0.95, abs=0.001)
+    # The trace shows the question we asked the small model, and what it cost.
+    (check,) = json.loads(trace["checks"])
+    assert (check["purpose"], check["answer"]) == ("same question", "yes")
+    assert check["model"] and check["cost_inr"] == float(trace["cost_inr"]) > 0
     assert ask(cached, SIMILAR)[0] == "hit"
     assert len(fake.small_requests) == 1
 
@@ -54,8 +61,10 @@ def test_similar_question_is_confirmed_once(cached, fake):
 def test_not_confirmed_means_miss(cached, fake, answer):
     ask(cached)
     fake.small_answer = answer
-    assert ask(cached, SIMILAR)[0] == "miss" and len(fake.requests) == 2
-    assert fake.small_requests
+    status, _, raw = ask(cached, SIMILAR)
+    assert status == "miss" and len(fake.requests) == 2 and fake.small_requests
+    (check,) = json.loads(trace_of(raw)["checks"])
+    assert check["answer"] == {"NO": "no", "MAYBE": "unclear", "down": "failed"}[answer]
 
 
 def test_threshold_is_per_team(cached, fake):

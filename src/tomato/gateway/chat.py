@@ -22,6 +22,7 @@ from tomato.gateway.guardrails import OutputSchema, TopicPolicy, repair_request
 from tomato.gateway.limits import Hold, Limiter, current_month
 from tomato.gateway.prompts import FilledPrompt, with_prompt
 from tomato.gateway.schemas import ChatRequest
+from tomato.gateway.small_model import Check
 from tomato.gateway.sse import Collector
 from tomato.gateway.traces import TracePublisher
 from tomato.shared.logs import request_id
@@ -52,6 +53,7 @@ class Call:
     first_token_ms: int | None = None
     # Every model call made for this request, including the gateway's own small ones.
     bills: list[tuple[Model, Usage]] = field(default_factory=list)
+    checks: list[Check] = field(default_factory=list)
     redactions: dict[str, int] = field(default_factory=dict)
     repaired: bool = False
     cache: str = "bypass"
@@ -63,6 +65,11 @@ class Call:
 
     def bill(self, model: Model, usage: Usage) -> None:
         self.bills.append((model, usage))
+
+    def record(self, check: Check) -> None:
+        self.checks.append(check)
+        if check.model:
+            self.bill(check.model, check.usage)
 
     def elapsed_ms(self) -> int:
         return round((time.perf_counter() - self.started) * 1000)
@@ -112,7 +119,7 @@ class ChatService:
         try:
             schema = OutputSchema.of_request(payload)
             call.hold = await self._hold(call, payload)
-            await self._topics.check(who.blocked_topics, payload["messages"], chaos, call.bill,
+            await self._topics.check(who.blocked_topics, payload["messages"], chaos, call.record,
                                      also=redactor.text(prompt.values) if prompt else "")
             # A cached answer would hide the failure that a chaos test wants to see. And
             # after redaction, questions about two different people can look the same.
@@ -120,7 +127,7 @@ class ChatService:
                 call.cache_key = cache_key(
                     payload, plan.policy, (prompt.name, prompt.version) if prompt else None)
             if call.cache_key:
-                hit = await self._cache.find(who, call.cache_key, call.bill)
+                hit = await self._cache.find(who, call.cache_key, call.record)
                 call.cache = "hit" if hit else "miss"
                 if hit:
                     return await self._reply_from_cache(call, hit, wants_usage)
@@ -252,7 +259,14 @@ class ChatService:
             "prompt": call.prompt.name if call.prompt else None,
             "prompt_version": call.prompt.version if call.prompt else None,
             "run_id": call.run_id,
+            "checks": [self._describe(check) for check in call.checks],
         })
+
+
+    def _describe(self, check: Check) -> dict:
+        cost = check.model.cost_micro_inr(check.usage, self._usd_to_inr) if check.model else 0
+        return {"purpose": check.purpose, "answer": check.answer, "latency_ms": check.latency_ms,
+                "model": check.model.name if check.model else None, "cost_inr": cost / 1_000_000}
 
 
 class _ChatStream(StreamingResponse):

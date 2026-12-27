@@ -18,7 +18,11 @@ ALTER TABLE teams
         CHECK (cache_threshold BETWEEN 0 AND 1),       -- least similarity of a cache hit
     ADD COLUMN IF NOT EXISTS cache_ttl_s     integer NOT NULL DEFAULT 3600
         CHECK (cache_ttl_s >= 0),
-    ADD COLUMN IF NOT EXISTS created_by      text NOT NULL DEFAULT 'admin';  -- admin, judge, eval
+    ADD COLUMN IF NOT EXISTS created_by      text NOT NULL DEFAULT 'admin';  -- admin, eval, system
+
+-- The username that people of this team log in with. NULL = the team has no login.
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS login text;
+CREATE UNIQUE INDEX IF NOT EXISTS teams_login ON teams (login);
 
 CREATE TABLE IF NOT EXISTS api_keys (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -90,6 +94,8 @@ ALTER TABLE traces
     ADD COLUMN IF NOT EXISTS prompt         text,     -- name in the registry
     ADD COLUMN IF NOT EXISTS prompt_version integer,
     ADD COLUMN IF NOT EXISTS run_id         text;     -- groups the requests of one conversation
+-- The gateway's own questions to a small model. Their cost is part of cost_inr.
+ALTER TABLE traces ADD COLUMN IF NOT EXISTS checks jsonb;
 CREATE INDEX IF NOT EXISTS traces_run ON traces (run_id) WHERE run_id IS NOT NULL;
 
 -- Prompt registry. Every prompt belongs to a team. A saved version never changes.

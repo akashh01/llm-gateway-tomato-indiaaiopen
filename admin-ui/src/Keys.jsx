@@ -7,8 +7,9 @@ const readRpm = (form) => {
   return { rpm: rpm === "" ? null : Number(rpm) };
 };
 
-export default function Keys({ teamId, disabled }) {
+export default function Keys({ teamId, user }) {
   const { data: keys, error, reload } = useApi(`/teams/${teamId}/keys`);
+  const locked = (key) => key.label && !user.is_admin; // the platform made it for itself
   const [created, setCreated] = useState(null);
   const [copied, setCopied] = useState(false);
   const [failure, setFailure] = useState(null);
@@ -66,7 +67,7 @@ export default function Keys({ teamId, disabled }) {
                 <tr key={key.id}>
                   <td><code>…{key.hint}</code> {key.label && <span className="badge">{key.label}</span>}</td>
                   <td>
-                    {disabled || key.revoked_at ? key.rpm ?? "no limit" : (
+                    {locked(key) || key.revoked_at ? key.rpm ?? "no limit" : (
                       <form className="row" onSubmit={(e) => change(e, key)}>
                         <input name="rpm" type="number" min="0" placeholder="no limit"
                           aria-label={`Requests per minute of key ${key.hint}`} defaultValue={key.rpm} />
@@ -77,7 +78,7 @@ export default function Keys({ teamId, disabled }) {
                   <td>{time(key.created_at)}</td>
                   <td>
                     {key.revoked_at ? <span className="badge">revoked</span>
-                      : disabled ? <span className="badge good">active</span>
+                      : locked(key) ? <span className="badge good">active</span>
                       : <button onClick={() => revoke(key)}>Revoke</button>}
                   </td>
                 </tr>
@@ -87,15 +88,13 @@ export default function Keys({ teamId, disabled }) {
         </div>
       )}
       {keys?.length === 0 && <p className="empty">No keys yet. The team needs one to send requests.</p>}
-      {!disabled && (
-        <form className="row new-key" onSubmit={create}>
-          <label>
-            Requests per minute
-            <input name="rpm" type="number" min="0" placeholder="no limit" />
-          </label>
-          <button className="primary">Create key</button>
-        </form>
-      )}
+      <form className="row new-key" onSubmit={create}>
+        <label>
+          Requests per minute
+          <input name="rpm" type="number" min="0" placeholder="no limit" />
+        </label>
+        <button className="primary">Create key</button>
+      </form>
     </>
   );
 }

@@ -9,6 +9,7 @@ import logging
 import uuid
 from collections import OrderedDict
 from typing import Literal
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -17,9 +18,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, ConfigDict, Field
 
 from tomato.agent import graph, orders
-from tomato.agent.seed import AGENT_PROMPT, seed
 from tomato.shared import teams
 from tomato.shared.config import Settings
+from tomato.shared.demo import AGENT_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,9 @@ class Agent:
         return result
 
 
-async def start(settings: Settings, pool: asyncpg.Pool) -> Agent:
-    team_id = await seed(pool)
+async def start(settings: Settings, pool: asyncpg.Pool, team_id: UUID) -> Agent:
+    if not await orders.list_all(pool):
+        await orders.reset(pool)
     key = await teams.renew_key(pool, team_id, "refund agent", RPM)
     return Agent(pool, settings.gateway_url, key)
 

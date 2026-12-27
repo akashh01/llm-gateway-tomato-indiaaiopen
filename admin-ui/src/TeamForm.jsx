@@ -3,7 +3,7 @@ import { useState } from "react";
 const POLICIES = ["cheapest", "fastest", "best"];
 const numberOrNull = (text) => (text === "" ? null : Number(text));
 
-export default function TeamForm({ team, role, disabled, onSave }) {
+export default function TeamForm({ team, disabled, onSave }) {
   const [message, setMessage] = useState(null);
 
   async function submit(event) {
@@ -45,7 +45,6 @@ export default function TeamForm({ team, role, disabled, onSave }) {
         <label>
           Rupees
           <input name="budget_inr" type="number" min="0" step="any" placeholder="no limit"
-            max={role === "judge" ? 50 : undefined} required={role === "judge"}
             defaultValue={team ? team.budget_inr : 50} />
         </label>
         <label>

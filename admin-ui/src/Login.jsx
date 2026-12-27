@@ -8,7 +8,7 @@ export default function Login({ onLogin }) {
     event.preventDefault();
     const body = Object.fromEntries(new FormData(event.target));
     try {
-      onLogin((await api("/login", { method: "POST", body })).role);
+      onLogin(await api("/login", { method: "POST", body }));
     } catch (e) {
       setError(e.message);
     }

@@ -16,9 +16,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tomato.agent import app as agent
 from tomato.control import auth, evals, observability, prompts
-from tomato.control.access import Pool, found, may_edit
-from tomato.control.auth import Accounts, CurrentRole, Role, current_role
-from tomato.shared import db, teams
+from tomato.control.access import Pool, admin_only, check_team, found, support_only
+from tomato.control.auth import ADMIN, Accounts, CurrentUser, User, current_user
+from tomato.shared import db, demo, teams
 from tomato.shared.config import Settings
 from tomato.shared.logs import RequestLogMiddleware, configure_logging
 
@@ -59,29 +59,24 @@ class KeyIn(BaseModel):
     rpm: int | None = Field(None, ge=0)
 
 
-def _check_judge_budget(role: Role, budget: Decimal | None, request: Request) -> None:
-    most = request.app.state.judge_max_budget_inr
-    if role == "judge" and (budget is None or budget > most):
-        raise HTTPException(403, f"The judge login can set a budget of at most ₹{most:g}")
+router = APIRouter(prefix="/admin", dependencies=[Depends(current_user)])
 
 
-router = APIRouter(prefix="/admin", dependencies=[Depends(current_role)])
-
-
-@router.post("/teams", status_code=201)
-async def create_team(body: TeamIn, pool: Pool, role: CurrentRole, request: Request) -> dict:
-    _check_judge_budget(role, body.budget_inr, request)
-    return dict(await teams.create_team(pool, **body.model_dump(), created_by=role))
+@router.post("/teams", status_code=201, dependencies=[Depends(admin_only)])
+async def create_team(body: TeamIn, pool: Pool) -> dict:
+    return dict(await teams.create_team(pool, **body.model_dump(), created_by=ADMIN))
 
 
 @router.get("/teams")
 async def list_teams(
-    pool: Pool, search: str = "", limit: Annotated[int, Query(ge=1, le=500)] = 200
+    pool: Pool, user: CurrentUser, search: str = "",
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ) -> list[dict]:
     """Newest first, with what each has used of this month's budget."""
     rows = await pool.fetch(
         """SELECT t.*, used.*
            FROM (SELECT * FROM teams WHERE strpos(lower(name), lower($1)) > 0
+                   AND ($3::uuid IS NULL OR id = $3)
                  ORDER BY created_at DESC LIMIT $2) t
            CROSS JOIN LATERAL (
                SELECT coalesce(sum(cost_inr), 0) AS spent_inr,
@@ -90,21 +85,17 @@ async def list_teams(
                WHERE team_id = t.id
                  AND month = to_char(now() AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM')
            ) used ORDER BY t.created_at DESC""",
-        search, limit,
+        search, limit, user.team_id,
     )
     return [dict(row) for row in rows]
 
 
-@router.patch("/teams/{team_id}")
-async def update_team(
-    team_id: UUID, body: TeamPatch, pool: Pool, role: CurrentRole, request: Request
-) -> dict:
-    await may_edit(role, pool, team_id)
+# Teams may not change their own row: a limit that you can raise yourself is not a limit.
+@router.patch("/teams/{team_id}", dependencies=[Depends(admin_only)])
+async def update_team(team_id: UUID, body: TeamPatch, pool: Pool) -> dict:
     changes = body.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(400, "Nothing to change")
-    if "budget_inr" in changes:
-        _check_judge_budget(role, body.budget_inr, request)
     # Column names come from TeamPatch's own fields, never from the caller.
     columns = ", ".join(f"{name} = ${i}" for i, name in enumerate(changes, start=2))
     row = await pool.fetchrow(
@@ -114,8 +105,9 @@ async def update_team(
 
 
 @router.get("/teams/{team_id}/usage")
-async def team_usage(team_id: UUID, pool: Pool) -> list[dict]:
+async def team_usage(team_id: UUID, pool: Pool, user: CurrentUser) -> list[dict]:
     """Totals per month, newest first."""
+    check_team(user, team_id)
     rows = await pool.fetch(
         """SELECT month, count(*) AS requests, sum(prompt_tokens) AS prompt_tokens,
                   sum(completion_tokens) AS completion_tokens, sum(total_tokens) AS total_tokens,
@@ -127,7 +119,9 @@ async def team_usage(team_id: UUID, pool: Pool) -> list[dict]:
 
 
 @router.get("/cache")
-async def cache_hit_rates(pool: Pool, hours: Annotated[int, Query(ge=1, le=8760)] = 24) -> list:
+async def cache_hit_rates(
+    pool: Pool, user: CurrentUser, hours: Annotated[int, Query(ge=1, le=8760)] = 24
+) -> list[dict]:
     """Per team. Requests that could not use the cache are counted apart, as `bypassed`."""
     rows = await pool.fetch(
         """SELECT r.team_id, t.name AS team,
@@ -139,15 +133,16 @@ async def cache_hit_rates(pool: Pool, hours: Annotated[int, Query(ge=1, le=8760)
                       AS hit_rate
            FROM traces r LEFT JOIN teams t ON t.id = r.team_id
            WHERE r.created_at > now() - make_interval(hours => $1) AND cache IS NOT NULL
+             AND ($2::uuid IS NULL OR r.team_id = $2)
            GROUP BY r.team_id, t.name ORDER BY hits DESC""",
-        hours,
+        hours, user.team_id,
     )
     return [dict(row) for row in rows]
 
 
 @router.post("/teams/{team_id}/keys", status_code=201)
-async def create_key(team_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
-    await may_edit(role, pool, team_id)
+async def create_key(team_id: UUID, body: KeyIn, pool: Pool, user: CurrentUser) -> dict:
+    check_team(user, team_id)
     try:
         key_id, api_key = await teams.create_key(pool, team_id, body.rpm)
     except asyncpg.ForeignKeyViolationError:
@@ -156,7 +151,8 @@ async def create_key(team_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) 
 
 
 @router.get("/teams/{team_id}/keys")
-async def list_keys(team_id: UUID, pool: Pool) -> list[dict]:
+async def list_keys(team_id: UUID, pool: Pool, user: CurrentUser) -> list[dict]:
+    check_team(user, team_id)
     rows = await pool.fetch(
         """SELECT id, hint, rpm, label, created_at, revoked_at FROM api_keys
            WHERE team_id = $1 ORDER BY created_at""",
@@ -166,8 +162,8 @@ async def list_keys(team_id: UUID, pool: Pool) -> list[dict]:
 
 
 @router.patch("/keys/{key_id}")
-async def update_key(key_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
-    await may_edit(role, pool, await _team_of(pool, key_id))
+async def update_key(key_id: UUID, body: KeyIn, pool: Pool, user: CurrentUser) -> dict:
+    await _check_key(user, pool, key_id)
     row = await pool.fetchrow(
         "UPDATE api_keys SET rpm = $2 WHERE id = $1 RETURNING id, hint, rpm, revoked_at",
         key_id, body.rpm,
@@ -176,8 +172,8 @@ async def update_key(key_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -
 
 
 @router.delete("/keys/{key_id}")
-async def revoke_key(key_id: UUID, pool: Pool, role: CurrentRole) -> dict:
-    await may_edit(role, pool, await _team_of(pool, key_id))
+async def revoke_key(key_id: UUID, pool: Pool, user: CurrentUser) -> dict:
+    await _check_key(user, pool, key_id)
     row = await pool.fetchrow(
         """UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
            RETURNING id, hint, rpm, revoked_at""",
@@ -186,8 +182,12 @@ async def revoke_key(key_id: UUID, pool: Pool, role: CurrentRole) -> dict:
     return dict(found(row))
 
 
-async def _team_of(pool: asyncpg.Pool, key_id: UUID) -> UUID | None:
-    return await pool.fetchval("SELECT team_id FROM api_keys WHERE id = $1", key_id)
+async def _check_key(user: User, pool: asyncpg.Pool, key_id: UUID) -> None:
+    key = found(await pool.fetchrow("SELECT team_id, label FROM api_keys WHERE id = $1", key_id))
+    check_team(user, key["team_id"])
+    if key["label"] and not user.is_admin:
+        raise HTTPException(403, f"The platform made this key for the {key['label']}. "
+                                 "Only the admin can change it.")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -197,10 +197,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings
-        app.state.accounts = Accounts(settings)
-        app.state.judge_max_budget_inr = settings.judge_max_budget_inr
         app.state.pool = await db.connect(settings.database_url, settings.db_pool_size)
-        app.state.agent = await agent.start(settings, app.state.pool)
+        demo_teams = await demo.seed(app.state.pool)
+        app.state.accounts = Accounts(settings, demo_teams)
+        app.state.agent = await agent.start(settings, app.state.pool, demo_teams["support"])
         yield
         await app.state.agent.close()
         await app.state.pool.close()
@@ -212,7 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(prompts.router)
     app.include_router(evals.router)
-    app.include_router(agent.router, prefix="/admin/agent", dependencies=[Depends(current_role)])
+    app.include_router(agent.router, prefix="/admin/agent", dependencies=[Depends(support_only)])
 
     @app.middleware("http")
     async def protect_pages(request: Request, call_next):

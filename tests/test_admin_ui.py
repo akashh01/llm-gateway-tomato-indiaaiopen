@@ -1,4 +1,4 @@
-"""Logins, the judge's limits, and the numbers behind the dashboard."""
+"""Logins, what a team's login can reach, and the numbers behind the dashboard."""
 
 import base64
 import json
@@ -17,8 +17,8 @@ def settings_with_logins(settings, tmp_path):
     (tmp_path / "index.html").write_text("<title>UI</title>")
     secret = type(settings.admin_token)
     return settings.model_copy(update={
-        "admin_password": secret("admin-pass"), "judge_password": secret("judge-pass"),
-        "ui_dir": tmp_path})
+        "admin_password": secret("admin-pass"), "support_password": secret("support-pass"),
+        "restaurants_password": secret("restaurants-pass"), "ui_dir": tmp_path})
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def log_in(settings_with_logins, _servers):
         if username:
             reply = client.post("/admin/login", json={
                 "username": username, "password": password or f"{username}-pass"})
-            assert reply.json() == {"role": username}
+            assert reply.json() == {"username": username, "is_admin": username == "admin"}
         return client
 
     yield start
@@ -50,14 +50,14 @@ def test_login_and_logout(log_in):
     client = log_in()
     for path in ("/me", "/teams", "/stats", "/traces", "/cache"):
         assert client.get(f"/admin{path}").status_code == 401, path
-    for username, password in (("admin", "judge-pass"), ("nobody", ""), ("admin", "")):
+    for username, password in (("admin", "support-pass"), ("nobody", ""), ("admin", "")):
         reply = client.post("/admin/login", json={"username": username, "password": password})
         assert reply.status_code == 401
 
     reply = client.post("/admin/login", json={"username": "admin", "password": "admin-pass"})
     cookie = reply.headers["set-cookie"].lower()
     assert "httponly" in cookie and "samesite=strict" in cookie and "secure" not in cookie
-    assert client.get("/admin/me").json() == {"role": "admin"}
+    assert client.get("/admin/me").json() == {"username": "admin", "is_admin": True}
     client.post("/admin/logout")
     assert client.get("/admin/me").status_code == 401
 
@@ -68,10 +68,10 @@ def test_cookie_is_secure_behind_https(log_in):
     assert "secure" in reply.headers["set-cookie"].lower()
 
 
-def test_judge_cannot_become_admin(log_in):
-    client = log_in("judge")
+def test_a_team_cannot_become_admin(log_in):
+    client = log_in("support")
     content, signature = client.cookies[COOKIE].split(".")
-    claims = json.loads(base64.urlsafe_b64decode(content)) | {"role": "admin"}
+    claims = json.loads(base64.urlsafe_b64decode(content)) | {"user": "admin"}
     forged = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
     for session in (f"{forged}.{signature}", f"{forged}.", "x", "x.y", "é.é"):
         client.cookies.clear()
@@ -100,35 +100,73 @@ def test_accounts_without_a_password_do_not_exist(settings, _servers):
         assert reply.status_code == 401
 
 
-def test_judge_can_manage_only_its_own_teams(log_in, new_client):
-    admin, judge = log_in("admin"), log_in("judge")
-    own = new_team(judge)
-    assert own["created_by"] == "judge"
-    key = judge.post(f"/admin/teams/{own['id']}/keys", json={"rpm": 5}).json()
-    assert judge.patch(f"/admin/teams/{own['id']}", json={"policy": "best"}).status_code == 200
-    assert judge.patch(f"/admin/keys/{key['id']}", json={"rpm": 6}).status_code == 200
-    assert judge.delete(f"/admin/keys/{key['id']}").status_code == 200
-
-    new_client()  # a team of the graders' tests
-    graders = sql("SELECT id FROM teams WHERE created_by = 'eval' LIMIT 1")[0]["id"]
-    for team_id in (new_team(admin)["id"], graders):
-        key = admin.post(f"/admin/teams/{team_id}/keys", json={}).json()
-        assert judge.get(f"/admin/teams/{team_id}/keys").status_code == 200
-        for reply in (judge.patch(f"/admin/teams/{team_id}", json={"name": "mine"}),
-                      judge.post(f"/admin/teams/{team_id}/keys", json={}),
-                      judge.patch(f"/admin/keys/{key['id']}", json={"rpm": 0}),
-                      judge.delete(f"/admin/keys/{key['id']}")):
-            assert reply.status_code == 403
+def own_team(client) -> str:
+    (team,) = client.get("/admin/teams").json()
+    return team["id"]
 
 
-def test_judge_budget_is_capped(log_in):
-    judge = log_in("judge")
-    team = new_team(judge, budget_inr=50)
-    for budget in (51, None):
-        body = {"name": "t", "budget_inr": budget}
-        assert judge.post("/admin/teams", json=body).status_code == 403
-        assert judge.patch(f"/admin/teams/{team['id']}", json=body).status_code == 403
-    assert new_team(log_in("admin"), budget_inr=None)["budget_inr"] is None
+def test_a_team_login_sees_only_its_own_team(log_in):
+    admin, support, restaurants = log_in("admin"), log_in("support"), log_in("restaurants")
+    ours, theirs = own_team(restaurants), own_team(support)
+    assert ours != theirs and len(admin.get("/admin/teams").json()) >= 2
+    trace = add_trace(uuid.UUID(theirs), run_id="secret-run")
+
+    # Lists hold nothing of the other team, even when asked for it by id.
+    for path in ("prompts", "datasets", "evals", "traces", f"traces?team_id={theirs}",
+                 "traces?run_id=secret-run", "stats", "cache", "teams?search=support"):
+        assert admin.get(f"/admin/{path}").status_code == 200
+        assert theirs not in restaurants.get(f"/admin/{path}").text, path
+    assert trace in [t["request_id"] for t in support.get("/admin/traces").json()]
+    seen = support.get("/admin/stats").json()
+    assert [t["team_id"] for t in seen["teams"]] == [theirs]
+    assert seen["total"]["requests"] == seen["teams"][0]["requests"]
+
+    # And its ids answer as if they did not exist, whatever one tries.
+    key = support.post(f"/admin/teams/{theirs}/keys", json={}).json()["id"]
+    prompt = support.get("/admin/prompts").json()[0]["id"]
+    dataset = support.get("/admin/datasets").json()[0]["id"]
+    run = {"prompt": "p", "versions": [1], "models": ["m"], "dataset_id": dataset}
+    cases = [{"input": "a", "expected": "b"}]
+    for method, path, body in (
+        ("GET", f"teams/{theirs}/usage", None), ("GET", f"teams/{theirs}/keys", None),
+        ("POST", f"teams/{theirs}/keys", {}), ("PATCH", f"keys/{key}", {"rpm": 0}),
+        ("DELETE", f"keys/{key}", None), ("GET", f"prompts/{prompt}/versions", None),
+        ("POST", f"teams/{theirs}/prompts", {"name": "x", "template": "x"}),
+        ("POST", f"prompts/{prompt}/versions", {"template": "x"}),
+        ("POST", f"prompts/{prompt}/promote", {"version": 1}),
+        ("POST", f"teams/{theirs}/datasets", {"name": "x", "cases": cases}),
+        ("PUT", f"datasets/{dataset}", {"cases": cases}), ("POST", f"teams/{theirs}/evals", run),
+    ):
+        reply = restaurants.request(method, f"/admin/{path}", json=body)
+        assert reply.status_code == 404, (method, path)
+    for path in ("orders", "chat", "orders/reset"):
+        method = "GET" if path == "orders" else "POST"
+        body = {"customer": "Asha", "message": "hi"}
+        assert restaurants.request(method, f"/admin/agent/{path}", json=body).status_code == 403
+
+
+def test_a_team_manages_its_keys_but_not_its_limits(log_in):
+    support = log_in("support")
+    team_id = own_team(support)
+    assert support.patch(f"/admin/teams/{team_id}", json={"budget_inr": 9999}).status_code == 403
+    assert support.post("/admin/teams", json={"name": "t"}).status_code == 403
+
+    key = support.post(f"/admin/teams/{team_id}/keys", json={"rpm": 5}).json()["id"]
+    assert support.patch(f"/admin/keys/{key}", json={"rpm": 6}).status_code == 200
+    assert support.delete(f"/admin/keys/{key}").status_code == 200
+
+    # Revoking the refund agent's own key would break the demo for everybody.
+    keys = support.get(f"/admin/teams/{team_id}/keys").json()
+    agents = next(k["id"] for k in keys if k["label"] == "refund agent")
+    assert support.delete(f"/admin/keys/{agents}").status_code == 403
+    assert support.patch(f"/admin/keys/{agents}", json={"rpm": 0}).status_code == 403
+
+
+def test_example_teams_are_made_once(log_in):
+    first, second = log_in("support"), log_in("support")
+    assert own_team(first) == own_team(second)
+    assert {p["name"] for p in second.get("/admin/prompts").json()} >= {
+        "refund-agent", "refund-decision"}
 
 
 def add_trace(team_id, **changes) -> str:

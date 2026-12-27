@@ -26,7 +26,7 @@ from tomato.gateway.catalog import Model
 from tomato.gateway.embeddings import Embedder, Embedding
 from tomato.gateway.errors import GatewayError
 from tomato.gateway.guardrails import text_of
-from tomato.gateway.small_model import Bill, SmallModel
+from tomato.gateway.small_model import Record, SmallModel
 from tomato.shared.teams import Identity
 
 logger = logging.getLogger(__name__)
@@ -108,16 +108,16 @@ class SemanticCache:
         self._timeout_s = timeout_s
         self._running: set[asyncio.Task] = set()
 
-    async def find(self, who: Identity, key: CacheKey, bill: Bill) -> CacheHit | None:
+    async def find(self, who: Identity, key: CacheKey, record: Record) -> CacheHit | None:
         """Never raises: if anything goes wrong, the request simply goes to a provider."""
         try:
             async with asyncio.timeout(self._timeout_s):
-                return await self._find(who, key, bill)
+                return await self._find(who, key, record)
         except (*DB_ERRORS, GatewayError) as exc:
             logger.error("cache lookup failed error=%s", type(exc).__name__)
             return None
 
-    async def _find(self, who: Identity, key: CacheKey, bill: Bill) -> CacheHit | None:
+    async def _find(self, who: Identity, key: CacheKey, record: Record) -> CacheHit | None:
         row = await self._pool.fetchrow(
             """SELECT reply, provider, model FROM cache_entries
                WHERE team_id = $1 AND context = $2 AND question_hash = $3
@@ -156,15 +156,16 @@ class SemanticCache:
             who.cache_threshold,
         )
         entry = next((r for r in rows if same_details(r["question"], key.question)), None)
-        if entry is None or not await self._same_question(entry["question"], key.question, bill):
+        if entry is None or not await self._same_question(entry["question"], key.question, record):
             logger.info("cache miss similar=%d confirmed=False", len(rows))
             return None
         await self._remember_wording(entry["id"], key, embedding)
         return CacheHit(entry["reply"], entry["provider"], entry["model"], entry["similarity"])
 
-    async def _same_question(self, a: str, b: str, bill: Bill) -> bool:
+    async def _same_question(self, a: str, b: str, record: Record) -> bool:
         question = json.dumps({"a": a, "b": b}, ensure_ascii=False)
-        return await self._model.ask(_SAME_INSTRUCTIONS, question, set(), bill) == "YES"
+        return bool(await self._model.ask(
+            "same question", _SAME_INSTRUCTIONS, question, set(), record))
 
     async def _remember_wording(self, entry_id: int, key: CacheKey, embedding: Embedding) -> None:
         """So this wording is confirmed only once. It expires with the original answer."""

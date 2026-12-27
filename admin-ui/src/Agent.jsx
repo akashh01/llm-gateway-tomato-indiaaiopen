@@ -88,7 +88,7 @@ export default function Agent() {
         <div>
           <h1>Refund agent</h1>
           <p className="muted">
-            An example app. It reaches models only through the gateway, as the team Refund Support.
+            An example app. It reaches models only through the gateway, as the team Customer Support.
           </p>
         </div>
         {chat.runId && <a href={`#traces?run=${chat.runId}`}>See this chat&apos;s traces</a>}

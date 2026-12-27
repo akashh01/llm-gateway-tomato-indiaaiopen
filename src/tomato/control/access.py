@@ -1,4 +1,7 @@
-"""What the admin API's endpoints share: the database, who may change what, and 404s."""
+"""What the admin API's endpoints share: the database, whose data a login may touch, and 404s.
+
+Lists take the user's team id: NULL, for the admin, means every team.
+"""
 
 from typing import Annotated
 from uuid import UUID
@@ -6,7 +9,7 @@ from uuid import UUID
 import asyncpg
 from fastapi import Depends, HTTPException, Request
 
-from tomato.control.auth import Role
+from tomato.control.auth import CurrentUser, User
 
 
 def _pool(request: Request) -> asyncpg.Pool:
@@ -16,13 +19,21 @@ def _pool(request: Request) -> asyncpg.Pool:
 Pool = Annotated[asyncpg.Pool, Depends(_pool)]
 
 
-async def may_edit(role: Role, pool: asyncpg.Pool, team_id: UUID | None) -> None:
-    """The judge login is public, so it must not be able to break anyone else's team."""
-    if role == "admin" or team_id is None:
-        return
-    owner = await pool.fetchval("SELECT created_by FROM teams WHERE id = $1", team_id)
-    if owner not in (None, "judge"):  # None: no such team, which the caller reports as a 404
-        raise HTTPException(403, "The judge login can only change teams made with it")
+def check_team(user: User, team_id: UUID | None) -> None:
+    """Another team's things answer like things that do not exist."""
+    if team_id is None or not (user.is_admin or user.team_id == team_id):
+        raise HTTPException(404, "Not found")
+
+
+def admin_only(user: CurrentUser) -> None:
+    if not user.is_admin:
+        raise HTTPException(403, "Only the admin can do this")
+
+
+def support_only(user: CurrentUser) -> None:
+    """The refund agent is Customer Support's app."""
+    if not user.is_admin and user.name != "support":
+        raise HTTPException(403, "Only Customer Support can use the refund agent")
 
 
 def found(row: asyncpg.Record | None) -> asyncpg.Record:

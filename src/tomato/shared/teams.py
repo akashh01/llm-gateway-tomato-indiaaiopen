@@ -59,7 +59,7 @@ async def create_team(
     cache_enabled: bool = True,
     cache_threshold: float = 0.78,
     cache_ttl_s: int = 3600,
-    created_by: Literal["admin", "judge", "eval", "system"] = "admin",
+    created_by: Literal["admin", "eval", "system"] = "admin",
 ) -> asyncpg.Record:
     return await db.fetchrow(
         """INSERT INTO teams (name, policy, budget_inr, budget_tokens, blocked_topics,

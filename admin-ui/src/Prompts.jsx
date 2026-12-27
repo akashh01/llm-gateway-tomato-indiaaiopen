@@ -3,7 +3,7 @@ import { api, useApi } from "./api.js";
 import Drawer from "./Drawer.jsx";
 import { time } from "./format.js";
 import Icon from "./Icon.jsx";
-import TeamPicker, { mayEdit } from "./TeamPicker.jsx";
+import TeamPicker from "./TeamPicker.jsx";
 
 const variablesOf = (template) =>
   [...new Set([...template.matchAll(/\{\{\s*(\w+)\s*\}\}/g)].map((match) => match[1]))];
@@ -20,7 +20,7 @@ function Template({ value, onChange, rows = 10 }) {
   );
 }
 
-function NewPrompt({ role, onCreated }) {
+function NewPrompt({ onCreated }) {
   const [template, setTemplate] = useState("");
   const [error, setError] = useState(null);
 
@@ -36,7 +36,7 @@ function NewPrompt({ role, onCreated }) {
   }
   return (
     <form className="form" onSubmit={submit}>
-      <TeamPicker role={role} />
+      <TeamPicker />
       <label>
         Name, which apps use to ask for it
         <input name="name" required pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="order-summary"
@@ -49,7 +49,7 @@ function NewPrompt({ role, onCreated }) {
   );
 }
 
-function Versions({ prompt, editable, onChanged }) {
+function Versions({ prompt, onChanged }) {
   const { data: versions, reload } = useApi(`/prompts/${prompt.id}/versions`);
   const [draft, setDraft] = useState(null);
   const [error, setError] = useState(null);
@@ -85,7 +85,7 @@ function Versions({ prompt, editable, onChanged }) {
   return (
     <>
       {error && <p className="error" role="alert">{error}</p>}
-      {editable && draft === null && (
+      {draft === null && (
         <button className="fit" onClick={() => setDraft(versions?.[0]?.template ?? "")}>
           <Icon name="plus" />New version
         </button>
@@ -106,7 +106,7 @@ function Versions({ prompt, editable, onChanged }) {
             <h3>Version {v.version}</h3>
             {v.version === prompt.live_version && <span className="badge good">live</span>}
             <span className="muted grow">{time(v.created_at)}, by {v.created_by}</span>
-            {editable && v.version !== prompt.live_version && (
+            {v.version !== prompt.live_version && (
               <button onClick={() => promote(v)}>Promote</button>
             )}
           </div>
@@ -128,7 +128,7 @@ function Versions({ prompt, editable, onChanged }) {
   );
 }
 
-export default function Prompts({ role }) {
+export default function Prompts() {
   const { data: prompts, error, reload } = useApi("/prompts");
   const [selected, setSelected] = useState(null); // a prompt's id, or "new"
   const prompt = prompts?.find((p) => p.id === selected);
@@ -168,14 +168,9 @@ export default function Prompts({ role }) {
         <Drawer title={prompt ? prompt.name : "New prompt"} onClose={() => setSelected(null)}
           subtitle={prompt ? prompt.team : "Version 1 is live at once"}>
           {prompt ? (
-            <>
-              {!mayEdit(role, prompt) && (
-                <p className="notice">The test login can only view this team&apos;s prompts.</p>
-              )}
-              <Versions prompt={prompt} editable={mayEdit(role, prompt)} onChanged={reload} />
-            </>
+            <Versions prompt={prompt} onChanged={reload} />
           ) : (
-            <NewPrompt role={role} onCreated={(id) => { setSelected(id); reload(); }} />
+            <NewPrompt onCreated={(id) => { setSelected(id); reload(); }} />
           )}
         </Drawer>
       )}

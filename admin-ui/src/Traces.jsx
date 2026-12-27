@@ -10,6 +10,12 @@ const FILTERS = {
   cache_hits: "Cache hits",
 };
 
+// Yes/no questions of the gateway itself.
+const CHECKS = {
+  "same question": "Cache: is it the same question?",
+  "blocked topics": "Guardrail: is it about a blocked topic?",
+};
+
 const answeredBy = (t) =>
   t.model ? `${t.provider}: ${t.model}` : t.cache === "hit" ? "cache" : "–";
 const isError = (t) => t.status >= 500 || t.outcome.startsWith("stream_");
@@ -60,6 +66,23 @@ function Details({ trace: t }) {
           </p>
         )}
       </section>
+      {t.checks?.length > 0 && (
+        <section>
+          <h3>Asked a small model</h3>
+          <ol className="attempts">
+            {t.checks.map((c, i) => (
+              <li key={i}>
+                {CHECKS[c.purpose] ?? c.purpose}
+                <span className={`badge ${c.answer === "failed" ? "bad" : ""}`}>{c.answer}</span>
+                <span className="muted">
+                  {c.model && `${c.model}, `}{duration(c.latency_ms)}, {rupees(c.cost_inr)}
+                </span>
+              </li>
+            ))}
+          </ol>
+          <p className="muted">These checks are part of the cost and latency above.</p>
+        </section>
+      )}
       <Facts title="Request" facts={{
         Id: <code>{t.request_id}</code>,
         Team: t.team ?? "(deleted)",

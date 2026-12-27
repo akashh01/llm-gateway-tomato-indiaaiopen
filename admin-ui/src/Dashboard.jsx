@@ -86,7 +86,7 @@ function TeamTable({ teams }) {
   );
 }
 
-export default function Dashboard() {
+export default function Dashboard({ user }) {
   const [hours, setHours] = useState(24);
   const { data, error, reload } = useApi(`/stats?hours=${hours}`);
   const total = data?.total;
@@ -102,7 +102,7 @@ export default function Dashboard() {
       <div className="page-head">
         <div>
           <h1>Dashboard</h1>
-          <p className="muted">Spend, speed and failures across all teams</p>
+          <p className="muted">Spend, speed and failures {user.is_admin ? "across all teams" : "of your team"}</p>
         </div>
         <div className="segments" role="group" aria-label="Period">
           {Object.entries(PERIODS).map(([value, label]) => (
@@ -129,7 +129,7 @@ export default function Dashboard() {
             <Columns title="Spend" rows={data.timeline} series={SPEND} format={rupees} when={when} />
             <Models models={data.models} />
           </div>
-          <TeamTable teams={data.teams} />
+          {user.is_admin && <TeamTable teams={data.teams} />}
           <p className="muted">
             Latency covers successful requests that reached a provider, not cache hits. Errors are
             failures on our side. Refused means over a limit, a blocked topic or an invalid request.

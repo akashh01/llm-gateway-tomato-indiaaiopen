@@ -1,4 +1,4 @@
-"""Who may use the admin API: `admin` may do anything, `judge` is the limited test login.
+"""Who may use the admin API: `admin` may do anything, a team's login only sees its own team.
 
 People log in with a password and get a signed cookie. Scripts send ADMIN_TOKEN instead,
 which counts as `admin`.
@@ -11,7 +11,9 @@ import json
 import logging
 import time
 from collections import defaultdict, deque
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -21,30 +23,42 @@ from tomato.shared.config import Settings
 
 logger = logging.getLogger(__name__)
 
-Role = Literal["admin", "judge"]
+ADMIN = "admin"
 
 COOKIE = "tomato_session"
 SESSION_S = 12 * 3600
 MAX_FAILURES = 10  # wrong passwords per account and minute
 
 
+@dataclass(frozen=True)
+class User:
+    name: str
+    team_id: UUID | None  # None = the admin, who sees every team
+
+    @property
+    def is_admin(self) -> bool:
+        return self.team_id is None
+
+
 class Accounts:
-    def __init__(self, settings: Settings):
-        passwords: dict[Role, SecretStr] = {
-            "admin": settings.admin_password, "judge": settings.judge_password}
+    def __init__(self, settings: Settings, teams: dict[str, UUID]):
+        """`teams` are the usernames of teams, and which team each one belongs to."""
+        self._teams = teams
+        passwords: dict[str, SecretStr] = {ADMIN: settings.admin_password} | {
+            name: getattr(settings, f"{name}_password") for name in teams}
         # An account without a password does not exist.
         self._passwords = {
-            role: secret.get_secret_value() for role, secret in passwords.items()
+            name: secret.get_secret_value() for name, secret in passwords.items()
             if secret.get_secret_value()
         }
         self._token = settings.admin_token.get_secret_value()
-        self._failures: defaultdict[Role, deque[float]] = defaultdict(deque)
+        self._failures: defaultdict[str, deque[float]] = defaultdict(deque)
 
     @property
     def any(self) -> bool:
         return bool(self._passwords or self._token)
 
-    def log_in(self, username: str, password: str) -> Role | None:
+    def log_in(self, username: str, password: str) -> User | None:
         expected = self._passwords.get(username)
         if expected is None:
             return None
@@ -58,31 +72,34 @@ class Accounts:
             logger.warning("login failed account=%s", username)
             return None
         failures.clear()
-        return username
+        return self._user(username)
 
-    def role_of_token(self, token: str) -> Role | None:
-        return "admin" if self._token and _same(token, self._token) else None
+    def _user(self, name: str) -> User:
+        return User(name, None if name == ADMIN else self._teams[name])
 
-    def new_session(self, role: Role) -> str:
-        content = base64.urlsafe_b64encode(
-            json.dumps({"role": role, "expires": int(time.time()) + SESSION_S}).encode()).decode()
-        return f"{content}.{self._sign(role, content)}"
+    def user_of_token(self, token: str) -> User | None:
+        return self._user(ADMIN) if self._token and _same(token, self._token) else None
 
-    def role_of_session(self, session: str) -> Role | None:
+    def new_session(self, user: User) -> str:
+        claims = {"user": user.name, "expires": int(time.time()) + SESSION_S}
+        content = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+        return f"{content}.{self._sign(user.name, content)}"
+
+    def user_of_session(self, session: str) -> User | None:
         content, _, signature = session.partition(".")
         try:
             claims = json.loads(base64.urlsafe_b64decode(content))
-            role, expires = claims["role"], claims["expires"]
-            if role in self._passwords and _same(signature, self._sign(role, content)):
-                return role if time.time() < expires else None
+            name, expires = claims["user"], claims["expires"]
+            if name in self._passwords and _same(signature, self._sign(name, content)):
+                return self._user(name) if time.time() < expires else None
         except (ValueError, TypeError, KeyError):
             pass
         return None
 
-    def _sign(self, role: Role, content: str) -> str:
-        # Signed with the account's own password, so changing it ends its sessions, and the
-        # published judge password is no help in forging an admin session.
-        key = hashlib.sha256(f"tomato-session:{self._passwords[role]}".encode()).digest()
+    def _sign(self, name: str, content: str) -> str:
+        # Signed with the account's own password, so changing it ends its sessions, and a
+        # team's password is no help in forging an admin session.
+        key = hashlib.sha256(f"tomato-session:{self._passwords[name]}".encode()).digest()
         return hmac.new(key, content.encode(), hashlib.sha256).hexdigest()
 
 
@@ -93,22 +110,26 @@ def _same(a: str, b: str) -> bool:
 _bearer = HTTPBearer(auto_error=False)
 
 
-def current_role(
+def current_user(
     request: Request, sent: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
-) -> Role:
+) -> User:
     accounts: Accounts = request.app.state.accounts
     if not accounts.any:
         raise HTTPException(503, "Set ADMIN_PASSWORD or ADMIN_TOKEN to use the admin API")
     if sent:
-        role = accounts.role_of_token(sent.credentials)
+        user = accounts.user_of_token(sent.credentials)
     else:
-        role = accounts.role_of_session(request.cookies.get(COOKIE, ""))
-    if role is None:
+        user = accounts.user_of_session(request.cookies.get(COOKIE, ""))
+    if user is None:
         raise HTTPException(401, "Log in first")
-    return role
+    return user
 
 
-CurrentRole = Annotated[Role, Depends(current_role)]
+CurrentUser = Annotated[User, Depends(current_user)]
+
+
+def _about(user: User) -> dict:
+    return {"username": user.name, "is_admin": user.is_admin}
 
 
 class Login(BaseModel):
@@ -122,14 +143,14 @@ router = APIRouter(prefix="/admin")
 @router.post("/login")
 async def log_in(body: Login, request: Request, response: Response) -> dict:
     accounts: Accounts = request.app.state.accounts
-    role = accounts.log_in(body.username.strip().lower(), body.password)
-    if role is None:
+    user = accounts.log_in(body.username.strip().lower(), body.password)
+    if user is None:
         raise HTTPException(401, "Wrong username or password")
     # Behind a host's proxy the request itself is plain HTTP, so look at what the browser used.
     scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
-    response.set_cookie(COOKIE, accounts.new_session(role), max_age=SESSION_S, httponly=True,
+    response.set_cookie(COOKIE, accounts.new_session(user), max_age=SESSION_S, httponly=True,
                         samesite="strict", secure=scheme.startswith("https"))
-    return {"role": role}
+    return _about(user)
 
 
 @router.post("/logout")
@@ -139,5 +160,5 @@ async def log_out(response: Response) -> dict:
 
 
 @router.get("/me")
-async def who_am_i(role: CurrentRole) -> dict:
-    return {"role": role}
+async def who_am_i(user: CurrentUser) -> dict:
+    return _about(user)
