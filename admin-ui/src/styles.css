@@ -179,6 +179,7 @@ td a { color: inherit; font-weight: 500; }
   margin: 0 0 0 auto; padding: 0; border: 0; background: var(--card); color: inherit;
   box-shadow: -8px 0 30px rgb(0 0 0 / 18%);
 }
+.drawer.wide { width: min(860px, 100vw); }
 .drawer::backdrop { background: rgb(0 0 0 / 38%); }
 .drawer-body { min-height: 100%; padding: 20px 24px 32px; display: grid; gap: 20px; align-content: start; }
 .drawer-head { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
@@ -202,7 +203,7 @@ dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 
 /* Controls */
-input, select, button {
+input, select, textarea, button {
   font: inherit; color: inherit; background: var(--card);
   border: 1px solid var(--border); border-radius: 7px; padding: 7px 11px;
 }
@@ -220,7 +221,7 @@ button.link:hover { text-decoration: underline; }
 .segments button[aria-pressed="true"] { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
 
 label { display: grid; gap: 5px; font-size: 13px; font-weight: 500; }
-label input, label select { font-size: 14px; font-weight: 400; width: 100%; }
+label input, label select, label textarea { font-size: 14px; font-weight: 400; width: 100%; }
 label.check { display: flex; align-items: center; gap: 8px; }
 label.check input { width: auto; }
 .search { position: relative; display: block; max-width: 320px; }
@@ -237,6 +238,44 @@ form .primary + p { margin-top: 10px; }
 .login img { width: 40px; }
 .login .primary { justify-content: center; }
 
+textarea, pre { font: 12.5px/1.55 ui-monospace, Consolas, monospace; }
+label textarea { font-size: 12.5px; resize: vertical; }
+pre {
+  margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--page);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.form { display: grid; gap: 16px; }
+.form .primary, .fit { justify-self: start; }
+.grow { flex: 1; min-width: 0; }
+.version { display: grid; gap: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
+.version h3 { margin: 0; }
+.choices { display: grid; gap: 7px; margin: 0; padding: 0; border: 0; }
+.choices legend { padding: 0 0 7px; font-size: 13px; font-weight: 500; }
+.choices label { font-weight: 400; }
+.answers { display: grid; gap: 6px; }
+.answers div { display: grid; grid-template-columns: 200px 60px 1fr; gap: 10px; align-items: center; }
+.answers .badge { justify-self: start; }
+
+/* Refund agent */
+.agent { display: grid; grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); gap: 16px; align-items: start; }
+.chat { display: grid; grid-template-rows: 1fr auto; gap: 14px; height: min(640px, 72vh); }
+.messages { overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.message { align-self: start; max-width: 85%; display: grid; gap: 6px; }
+.message > p { padding: 9px 13px; border-radius: 12px; background: var(--hover); white-space: pre-wrap; overflow-wrap: anywhere; }
+.message.mine { align-self: end; }
+.message.mine > p { background: var(--accent); color: #fff; }
+.ideas { display: grid; gap: 8px; justify-items: start; }
+.ideas button { text-align: left; font-weight: 400; }
+.step { font-size: 13px; }
+.step summary { width: auto; }
+.step pre { margin-top: 6px; }
+.order {
+  display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+.order .badge { justify-self: start; grid-column: 1 / -1; }
+.order + .muted { margin-top: 12px; }
+
 @media (max-width: 1240px) { .tiles { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 800px) {
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
@@ -245,7 +284,9 @@ form .primary + p { margin-top: 10px; }
     border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px;
   }
   .account { display: flex; align-items: center; gap: 12px; border: 0; padding: 0 8px; margin-left: auto; }
-  nav { display: flex; order: 1; flex: 1 0 100%; }
+  nav { display: flex; flex-wrap: wrap; order: 1; flex: 1 0 100%; }
+  .agent { grid-template-columns: minmax(0, 1fr); }
+  .answers div { grid-template-columns: 1fr auto; }
   main { padding: 18px 14px 40px; }
   dl { grid-template-columns: 130px 1fr; }
 }
@@ -253,3 +294,4 @@ form .primary + p { margin-top: 10px; }
   .fields { grid-template-columns: 1fr; }
   .tiles { grid-template-columns: repeat(2, 1fr); }
 }
+a { color: inherit; }

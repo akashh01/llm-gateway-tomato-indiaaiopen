@@ -71,7 +71,9 @@ class CacheHit:
     similarity: float
 
 
-def cache_key(payload: dict[str, Any], policy: str) -> CacheKey | None:
+def cache_key(
+    payload: dict[str, Any], policy: str, prompt: tuple[str, int] | None = None
+) -> CacheKey | None:
     """None if this request must not be cached. Expects a payload without personal data."""
     if _NEVER & payload.keys() or payload.get("n") not in (None, 1):
         return None
@@ -91,6 +93,8 @@ def cache_key(payload: dict[str, Any], policy: str) -> CacheKey | None:
         "earlier": earlier,
         "last": {k: v for k, v in last.items() if k != "content"},
     }
+    if prompt:  # so that a newly promoted version never gets the old one's answers
+        context["prompt"] = prompt
     encoded = json.dumps(context, sort_keys=True).encode()
     return CacheKey(hashlib.sha256(encoded).hexdigest(), question)
 

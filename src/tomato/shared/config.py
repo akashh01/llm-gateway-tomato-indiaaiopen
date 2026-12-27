@@ -31,6 +31,12 @@ class Settings(BaseSettings):
 
     usd_to_inr: float = 90.0
 
+    # Where the eval runner and the refund agent reach the gateway, like any other client.
+    gateway_url: str = "http://127.0.0.1:8000"
+
+    # Least time between an eval's calls to one model. Free tiers allow only a few a minute.
+    eval_interval_s: float = 4.0
+
     openai_api_key: SecretStr = SecretStr("")
     openai_base_url: str = "https://api.openai.com/v1"
 

@@ -2,7 +2,8 @@
 
 An OpenAI-compatible LLM gateway in front of OpenAI, Gemini and Groq. Built in iterations; so
 far: streaming and tool calls, team API keys, routing policies, fallback with a circuit breaker,
-rate limits, token and ₹ budgets, guardrails, a semantic cache, a trace per request, and an admin UI with a dashboard.
+rate limits, token and ₹ budgets, guardrails, a semantic cache, a prompt registry with evals, a
+trace per request, an admin UI with a dashboard, and a refund agent that runs on all of it.
 
 ## Run
 
@@ -18,8 +19,8 @@ Needs [uv](https://docs.astral.sh/uv/) and Docker.
 | Service | Where | Job |
 |---|---|---|
 | Gateway | `127.0.0.1:8000` | Serves `/v1/chat/completions` |
-| Control plane | `127.0.0.1:8001` | The admin UI, and its API (documented at `/docs`) |
-| Trace worker | | Moves traces from the queue into Postgres |
+| Control plane | `127.0.0.1:8001` | The admin UI, its API (documented at `/docs`), and the refund agent |
+| Workers | | Move traces from the queue into Postgres, and run evals |
 
 If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 4.
 
@@ -78,6 +79,51 @@ Set `cache_enabled`, `cache_threshold` and `cache_ttl_s` (default one hour) on a
 control plane. `x-tomato-cache` says `hit`, `miss` or `bypass`, and `GET /admin/cache` gives the
 hit rate per team. Embedding calls are not charged to teams.
 
+## Prompt registry
+
+Each team has its own prompts, with numbered versions that never change once saved. One version is
+live. An app names the prompt instead of sending its text:
+
+    {"model": "auto", "messages": [{"role": "user", "content": "It arrived cold"}],
+     "prompt": {"name": "refund-decision", "variables": {"item": "Biryani", "total": 320, "hours": 2}}}
+
+- The gateway fills in the `{{blanks}}` and adds the result as the first system message. With the
+  OpenAI SDK, send `prompt` in `extra_body`. Add `"version": 2` to use one that is not live.
+- **Promote** a version in the admin UI and the gateway serves it within 10 seconds, without a
+  deploy. To go back, promote the old one.
+- A missing variable or an unknown prompt is a 400 (`invalid_prompt`). Redaction and blocked topics
+  also cover what is filled in. The version is part of the cache key, so a new version never gets
+  the old one's answers. `x-tomato-prompt` and the trace say which version answered.
+
+## Evals
+
+A dataset is a list of cases: variables, the user's message, and the right answer. A run sends every
+case to up to two versions on up to two models, and shows accuracy, average latency and cost.
+
+- An answer is right if it equals the expected one, ignoring capitals and the punctuation around
+  it. So evals suit prompts that answer with a label. Calls that failed are counted apart.
+- The eval worker is an ordinary client of the gateway with a key of that team, so runs are traced,
+  and paid from the team's budget. If it stops, the run continues later where it was.
+- Runs skip the cache, and send `X-Tomato-Fallback: off`, because an answer from another model would
+  count for the wrong one. Such requests do not open the circuit breaker, so an eval that reaches a
+  rate limit cannot take a model away from real traffic. It still uses up the same provider quota.
+- `EVAL_INTERVAL_S` (default 4) spaces the calls to each model, for free tiers. Lower it on paid ones.
+
+## Refund agent
+
+An example app in `src/tomato/agent/`: a customer asks for a refund, and the agent looks up mock
+orders, refunds, or passes the case to a person. It is a LangGraph graph with two nodes, `model` and
+`tools`. It reaches models only through the gateway, as the team *Refund Support*, and its
+instructions are the registry prompt `refund-agent`.
+
+- The rules about money are in code (`orders.py`), not in the prompt: one refund per order, at most
+  its total, within 24 hours of delivery, and a person decides above ₹500. A model that was tricked
+  still cannot break them. It can only see the orders of the customer in the chat.
+- It stops after 6 model calls per message. Every call carries `X-Tomato-Run-Id`, so the UI can
+  show the traces of one conversation together.
+- Conversations are kept in memory (the last 200), so a restart forgets them. The mock orders are
+  shared by everyone; **Reset orders** restores them.
+
 ## When a provider fails
 
 - 429, 5xx: one retry after a short random wait, then the next model. A `Retry-After` of more
@@ -114,14 +160,14 @@ logged or traced. The cache does store questions and answers, until they expire.
 ## Admin UI
 
 A small React app in `admin-ui/`, served by the control plane as plain files, so the UI and its
-API share one address. It has three pages: a dashboard (p50 and p95 latency, error rate, spend and
-cache hit rate, in total and by team), the trace of every request, and teams with their keys,
-budgets and policies.
+API share one address. It has a dashboard (p50 and p95 latency, error rate, spend and cache hit
+rate, in total and by team), the trace of every request, teams with their keys, budgets and
+policies, prompts, evals, and the refund agent.
 
 | Login | Can do |
 |---|---|
 | `admin` (`ADMIN_PASSWORD`) | Everything |
-| `judge` (`JUDGE_PASSWORD`) | See everything. Create teams with a budget of up to ₹50, and change only the teams made with this login |
+| `judge` (`JUDGE_PASSWORD`) | See everything. Create teams with a budget of up to ₹50, and change only the teams made with this login, with their prompts and evals. Chat with the refund agent |
 
 - The server enforces these limits, not just the buttons. An account without a password is off.
 - A login is a signed cookie that lasts 12 hours. Page scripts cannot read it, and changing the

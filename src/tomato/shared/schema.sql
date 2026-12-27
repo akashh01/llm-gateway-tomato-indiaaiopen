@@ -81,3 +81,80 @@ CREATE TABLE IF NOT EXISTS cache_entries (
     UNIQUE (team_id, context, question_hash)
 );
 CREATE INDEX IF NOT EXISTS cache_entries_created ON cache_entries (created_at);
+
+-- Keys the platform made for itself, e.g. for the refund agent. One per team and use.
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS label text;
+CREATE UNIQUE INDEX IF NOT EXISTS api_keys_label ON api_keys (team_id, label);
+
+ALTER TABLE traces
+    ADD COLUMN IF NOT EXISTS prompt         text,     -- name in the registry
+    ADD COLUMN IF NOT EXISTS prompt_version integer,
+    ADD COLUMN IF NOT EXISTS run_id         text;     -- groups the requests of one conversation
+CREATE INDEX IF NOT EXISTS traces_run ON traces (run_id) WHERE run_id IS NOT NULL;
+
+-- Prompt registry. Every prompt belongs to a team. A saved version never changes.
+CREATE TABLE IF NOT EXISTS prompts (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    team_id      uuid NOT NULL REFERENCES teams (id) ON DELETE CASCADE,
+    name         text NOT NULL,
+    live_version integer NOT NULL DEFAULT 1,
+    live_since   timestamptz NOT NULL DEFAULT now(),
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (team_id, name)
+);
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    prompt_id  uuid NOT NULL REFERENCES prompts (id) ON DELETE CASCADE,
+    version    integer NOT NULL,
+    template   text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (prompt_id, version)
+);
+
+-- cases: [{"variables": {...}, "input": "...", "expected": "..."}]
+CREATE TABLE IF NOT EXISTS datasets (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    team_id    uuid NOT NULL REFERENCES teams (id) ON DELETE CASCADE,
+    name       text NOT NULL,
+    cases      jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (team_id, name)
+);
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    team_id      uuid NOT NULL REFERENCES teams (id) ON DELETE CASCADE,
+    prompt       text NOT NULL,
+    versions     integer[] NOT NULL,
+    models       text[] NOT NULL,
+    dataset      text NOT NULL,
+    cases        jsonb NOT NULL,      -- a copy, so editing the dataset does not change old runs
+    status       text NOT NULL DEFAULT 'queued',  -- queued, running, done, failed
+    error        text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    heartbeat_at timestamptz,         -- a run whose worker went silent is picked up again
+    finished_at  timestamptz
+);
+CREATE INDEX IF NOT EXISTS eval_runs_created ON eval_runs (created_at);
+-- Cost, tokens and latency are not repeated here: they are in the request's trace.
+CREATE TABLE IF NOT EXISTS eval_results (
+    run_id     uuid NOT NULL REFERENCES eval_runs (id) ON DELETE CASCADE,
+    version    integer NOT NULL,
+    model      text NOT NULL,
+    case_no    integer NOT NULL,
+    answer     text,
+    correct    boolean,               -- NULL = no answer to judge, see error
+    error      text,
+    request_id text,
+    PRIMARY KEY (run_id, version, model, case_no)
+);
+
+-- The refund agent's mock orders. Ages are fixed, so that the demo never gets too old.
+CREATE TABLE IF NOT EXISTS demo_orders (
+    id                  text PRIMARY KEY,
+    customer            text NOT NULL,
+    item                text NOT NULL,
+    total_inr           numeric NOT NULL,
+    delivered_hours_ago integer,      -- NULL = still on its way
+    refunded_inr        numeric,
+    escalated           text          -- why it was passed to a person
+);

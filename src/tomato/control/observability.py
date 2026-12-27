@@ -87,6 +87,7 @@ async def stats(request: Request, hours: Hours = 24) -> dict:
 async def list_traces(
     request: Request,
     team_id: UUID | None = None,
+    run_id: str | None = None,
     show: Literal["all", "errors", "refused", "fallbacks", "cache_hits"] = "all",
     before: datetime | None = None,
     before_id: str = "",
@@ -100,11 +101,13 @@ async def list_traces(
                    r.policy, r.provider, r.model, r.stream, r.status, r.outcome, r.fallback,
                    r.attempts, r.prompt_tokens, r.completion_tokens, r.total_tokens,
                    r.cost_inr::float AS cost_inr, r.usage_estimated, r.first_token_ms,
-                   r.latency_ms, r.redactions, r.output_repaired, r.cache, r.cache_similarity
+                   r.latency_ms, r.redactions, r.output_repaired, r.cache, r.cache_similarity,
+                   r.prompt, r.prompt_version, r.run_id
             FROM traces r LEFT JOIN teams t ON t.id = r.team_id
             WHERE {only} AND ($1::uuid IS NULL OR r.team_id = $1)
+              AND ($5::text IS NULL OR r.run_id = $5)
               AND ($2::timestamptz IS NULL OR (r.created_at, r.request_id) < ($2, $3))
             ORDER BY r.created_at DESC, r.request_id DESC LIMIT $4""",
-        team_id, before, before_id, limit,
+        team_id, before, before_id, limit, run_id,
     )
     return [dict(row) for row in rows]

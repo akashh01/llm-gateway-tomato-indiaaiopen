@@ -191,7 +191,8 @@ def test_charts_cover_the_whole_period(log_in, hours, bars):
         added = {name: sum(bar[name] for bar in reply["timeline"])
                  for name in ("answered", "cache_hits", "refused", "errors", "cost_inr")}
         # Every request is in exactly one part of one bar.
-        assert reply["total"]["requests"] == sum(added.values()) - added["cost_inr"]
+        assert reply["total"]["requests"] == sum(
+            number for name, number in added.items() if name != "cost_inr")
         return added | {"model": sum(m["requests"] for m in reply["models"]
                                      if m["model"] == "chart-model")}
 

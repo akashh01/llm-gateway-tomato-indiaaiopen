@@ -12,6 +12,7 @@ from tomato.shared.teams import Policy
 class Plan:
     policy: Policy
     models: list[Model]
+    pinned: bool = False  # only this model will do, as in an eval
 
 
 def plan(requested: str, team_policy: Policy, configured: Collection[str]) -> Plan:

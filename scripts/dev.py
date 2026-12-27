@@ -1,4 +1,4 @@
-"""Start the gateway, control plane and trace worker together. Ctrl+C stops all three.
+"""Start the gateway, control plane and workers together. Ctrl+C stops all three.
 
     docker compose up -d --wait
     uv run python scripts/dev.py
@@ -16,10 +16,12 @@ CONTROL_PORT = os.environ.get("CONTROL_PORT", "8001")
 SERVICES = {
     "gateway": ["uvicorn", "--factory", "tomato.gateway.app:create_app", "--port", GATEWAY_PORT],
     "control": ["uvicorn", "--factory", "tomato.control.app:create_app", "--port", CONTROL_PORT],
-    "worker": ["tomato.workers.traces"],
+    "worker": ["tomato.workers"],
 }
 
-env = {"EVAL_HOOKS_ENABLED": "true"} | os.environ  # for local use, unless you say otherwise
+# For local use, unless you say otherwise.
+env = {"EVAL_HOOKS_ENABLED": "true",
+       "GATEWAY_URL": f"http://127.0.0.1:{GATEWAY_PORT}"} | os.environ
 running = {
     name: subprocess.Popen([sys.executable, "-m", *command], env=env)
     for name, command in SERVICES.items()

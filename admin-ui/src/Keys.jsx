@@ -64,7 +64,7 @@ export default function Keys({ teamId, disabled }) {
             <tbody>
               {keys.map((key) => (
                 <tr key={key.id}>
-                  <td><code>…{key.hint}</code></td>
+                  <td><code>…{key.hint}</code> {key.label && <span className="badge">{key.label}</span>}</td>
                   <td>
                     {disabled || key.revoked_at ? key.rpm ?? "no limit" : (
                       <form className="row" onSubmit={(e) => change(e, key)}>

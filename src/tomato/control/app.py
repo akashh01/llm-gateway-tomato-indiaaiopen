@@ -14,7 +14,9 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from tomato.control import auth, observability
+from tomato.agent import app as agent
+from tomato.control import auth, evals, observability, prompts
+from tomato.control.access import Pool, found, may_edit
 from tomato.control.auth import Accounts, CurrentRole, Role, current_role
 from tomato.shared import db, teams
 from tomato.shared.config import Settings
@@ -57,20 +59,6 @@ class KeyIn(BaseModel):
     rpm: int | None = Field(None, ge=0)
 
 
-def _pool(request: Request) -> asyncpg.Pool:
-    return request.app.state.pool
-
-
-Pool = Annotated[asyncpg.Pool, Depends(_pool)]
-async def _may_edit(role: Role, pool: asyncpg.Pool, team_id: UUID | None) -> None:
-    """The judge login is public, so it must not be able to break anyone else's team."""
-    if role == "admin" or team_id is None:
-        return
-    owner = await pool.fetchval("SELECT created_by FROM teams WHERE id = $1", team_id)
-    if owner not in (None, "judge"):  # None: no such team, which the caller reports as a 404
-        raise HTTPException(403, "The judge login can only change teams made with it")
-
-
 def _check_judge_budget(role: Role, budget: Decimal | None, request: Request) -> None:
     most = request.app.state.judge_max_budget_inr
     if role == "judge" and (budget is None or budget > most):
@@ -111,7 +99,7 @@ async def list_teams(
 async def update_team(
     team_id: UUID, body: TeamPatch, pool: Pool, role: CurrentRole, request: Request
 ) -> dict:
-    await _may_edit(role, pool, team_id)
+    await may_edit(role, pool, team_id)
     changes = body.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(400, "Nothing to change")
@@ -122,7 +110,7 @@ async def update_team(
     row = await pool.fetchrow(
         f"UPDATE teams SET {columns} WHERE id = $1 RETURNING *", team_id, *changes.values()
     )
-    return dict(_found(row))
+    return dict(found(row))
 
 
 @router.get("/teams/{team_id}/usage")
@@ -159,7 +147,7 @@ async def cache_hit_rates(pool: Pool, hours: Annotated[int, Query(ge=1, le=8760)
 
 @router.post("/teams/{team_id}/keys", status_code=201)
 async def create_key(team_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
-    await _may_edit(role, pool, team_id)
+    await may_edit(role, pool, team_id)
     try:
         key_id, api_key = await teams.create_key(pool, team_id, body.rpm)
     except asyncpg.ForeignKeyViolationError:
@@ -170,7 +158,7 @@ async def create_key(team_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) 
 @router.get("/teams/{team_id}/keys")
 async def list_keys(team_id: UUID, pool: Pool) -> list[dict]:
     rows = await pool.fetch(
-        """SELECT id, hint, rpm, created_at, revoked_at FROM api_keys
+        """SELECT id, hint, rpm, label, created_at, revoked_at FROM api_keys
            WHERE team_id = $1 ORDER BY created_at""",
         team_id,
     )
@@ -179,33 +167,27 @@ async def list_keys(team_id: UUID, pool: Pool) -> list[dict]:
 
 @router.patch("/keys/{key_id}")
 async def update_key(key_id: UUID, body: KeyIn, pool: Pool, role: CurrentRole) -> dict:
-    await _may_edit(role, pool, await _team_of(pool, key_id))
+    await may_edit(role, pool, await _team_of(pool, key_id))
     row = await pool.fetchrow(
         "UPDATE api_keys SET rpm = $2 WHERE id = $1 RETURNING id, hint, rpm, revoked_at",
         key_id, body.rpm,
     )
-    return dict(_found(row))
+    return dict(found(row))
 
 
 @router.delete("/keys/{key_id}")
 async def revoke_key(key_id: UUID, pool: Pool, role: CurrentRole) -> dict:
-    await _may_edit(role, pool, await _team_of(pool, key_id))
+    await may_edit(role, pool, await _team_of(pool, key_id))
     row = await pool.fetchrow(
         """UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
            RETURNING id, hint, rpm, revoked_at""",
         key_id,
     )
-    return dict(_found(row))
+    return dict(found(row))
 
 
 async def _team_of(pool: asyncpg.Pool, key_id: UUID) -> UUID | None:
     return await pool.fetchval("SELECT team_id FROM api_keys WHERE id = $1", key_id)
-
-
-def _found(row: asyncpg.Record | None) -> asyncpg.Record:
-    if row is None:
-        raise HTTPException(404, "Not found")
-    return row
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -214,10 +196,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.settings = settings
         app.state.accounts = Accounts(settings)
         app.state.judge_max_budget_inr = settings.judge_max_budget_inr
         app.state.pool = await db.connect(settings.database_url)
+        app.state.agent = await agent.start(settings, app.state.pool)
         yield
+        await app.state.agent.close()
         await app.state.pool.close()
 
     app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan)
@@ -225,6 +210,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(observability.router)
     app.include_router(router)
+    app.include_router(prompts.router)
+    app.include_router(evals.router)
+    app.include_router(agent.router, prefix="/admin/agent", dependencies=[Depends(current_role)])
 
     @app.middleware("http")
     async def protect_pages(request: Request, call_next):

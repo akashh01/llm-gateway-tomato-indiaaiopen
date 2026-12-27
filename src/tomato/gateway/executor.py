@@ -48,7 +48,8 @@ class Executor:
                 self._note(attempts, model, "chaos")
             elif not self.breaker.allow(model.name):
                 self._note(attempts, model, "circuit_open")
-            elif served := await self._try_model(model, payload, stream, attempts):
+            elif served := await self._try_model(
+                    model, payload, stream, attempts, plan.pinned):
                 return served
             elif attempts[-1]["result"] in PROVIDER_WIDE:
                 given_up.add(model.provider)
@@ -56,7 +57,7 @@ class Executor:
         raise AllModelsFailed(f"every model failed: {tried}")
 
     async def _try_model(
-        self, model: Model, payload: Payload, stream: bool, attempts: list[dict]
+        self, model: Model, payload: Payload, stream: bool, attempts: list[dict], pinned: bool
     ) -> Served | None:
         for is_retry in (False, True):
             try:
@@ -66,7 +67,12 @@ class Executor:
                 if exc.kind is ErrorKind.BAD_REQUEST:
                     self.breaker.success(model.name)  # it is up, it just disliked the request
                     raise
-                self.breaker.failure(model.name)
+                if pinned:
+                    # Evals send many requests at once. If they reach a rate limit, that must
+                    # not take the model away from everybody else.
+                    self.breaker.abandon(model.name)
+                else:
+                    self.breaker.failure(model.name)
                 wait = self._retry_wait(exc)
                 if is_retry or wait is None or self.breaker.is_open(model.name):
                     return None

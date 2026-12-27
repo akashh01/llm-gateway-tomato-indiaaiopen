@@ -1,17 +1,24 @@
 import { useEffect, useState } from "react";
 import { api, setOnLoggedOut } from "./api.js";
+import Agent from "./Agent.jsx";
 import Dashboard from "./Dashboard.jsx";
+import Evals from "./Evals.jsx";
 import Icon from "./Icon.jsx";
 import Login from "./Login.jsx";
+import Prompts from "./Prompts.jsx";
 import Teams from "./Teams.jsx";
 import Traces from "./Traces.jsx";
 
-const PAGES = { dashboard: Dashboard, traces: Traces, teams: Teams };
+const PAGES = { dashboard: Dashboard, traces: Traces, teams: Teams, prompts: Prompts, evals: Evals, agent: Agent };
+const TITLES = { agent: "Refund agent" }; // the others are called what they are
 
 /** The page lives in the address, e.g. #traces?team=..., so reload and back work. */
 function readAddress() {
   const [name, query] = window.location.hash.slice(1).split("?");
-  return { page: name in PAGES ? name : "dashboard", teamId: new URLSearchParams(query).get("team") };
+  const params = new URLSearchParams(query);
+  return {
+    page: name in PAGES ? name : "dashboard", teamId: params.get("team"), runId: params.get("run"),
+  };
 }
 
 export default function App() {
@@ -38,7 +45,7 @@ export default function App() {
         <nav>
           {Object.keys(PAGES).map((name) => (
             <a key={name} href={`#${name}`} aria-current={name === address.page ? "page" : undefined}>
-              <Icon name={name} />{name}
+              <Icon name={name} />{TITLES[name] ?? name}
             </a>
           ))}
         </nav>
@@ -48,7 +55,8 @@ export default function App() {
         </div>
       </aside>
       <main>
-        <Page key={address.teamId} role={role} teamId={address.teamId} />
+        <Page key={`${address.teamId} ${address.runId}`} role={role} teamId={address.teamId}
+          runId={address.runId} />
       </main>
     </div>
   );

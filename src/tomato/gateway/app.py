@@ -18,6 +18,7 @@ from tomato.gateway.errors import GatewayError, InvalidRequest
 from tomato.gateway.executor import Executor
 from tomato.gateway.guardrails import TopicPolicy
 from tomato.gateway.limits import Limiter
+from tomato.gateway.prompts import PromptStore
 from tomato.gateway.providers import build_providers
 from tomato.gateway.router import failing_providers
 from tomato.gateway.schemas import ChatRequest
@@ -60,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.pool = pool
             app.state.configured = configured
             app.state.authenticator = Authenticator(pool)
+            app.state.prompts = PromptStore(pool)
             app.state.chat = ChatService(
                 executor, set(configured), Limiter(redis, pool), TopicPolicy(small_model), cache,
                 traces, settings.usd_to_inr)
@@ -102,9 +104,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         who: Annotated[Identity, Depends(_identify)],
         x_tomato_chaos: Annotated[str | None, Header()] = None,
         cache_control: Annotated[str | None, Header()] = None,
+        x_tomato_fallback: Annotated[str | None, Header()] = None,
+        x_tomato_run_id: Annotated[str | None, Header()] = None,
     ):
         fresh = bool(re.search(r"\bno-(cache|store)\b", cache_control or "", re.IGNORECASE))
+        prompt = None
+        if body.prompt:
+            prompt = await request.app.state.prompts.fill(who.team_id, body.prompt)
+        if not re.fullmatch(r"[\w-]{1,64}", x_tomato_run_id or ""):
+            x_tomato_run_id = None
         return await request.app.state.chat.handle(
-            body, who, failing_providers(x_tomato_chaos), fresh)
+            body, who, failing_providers(x_tomato_chaos), fresh, prompt=prompt,
+            fallback=(x_tomato_fallback or "").strip().lower() != "off", run_id=x_tomato_run_id)
 
     return app

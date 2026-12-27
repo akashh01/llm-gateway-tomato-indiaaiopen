@@ -32,6 +32,10 @@ class InvalidRequest(GatewayError):
     status, code, type = 400, "bad_request", "invalid_request_error"
 
 
+class InvalidPrompt(GatewayError):
+    status, code, type = 400, "invalid_prompt", "invalid_request_error"
+
+
 class InvalidApiKey(GatewayError):
     status, code, type = 401, "invalid_api_key", "authentication_error"
 

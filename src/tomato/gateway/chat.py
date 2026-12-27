@@ -20,6 +20,7 @@ from tomato.gateway.errors import GatewayError, InvalidOutput, ProviderError
 from tomato.gateway.executor import Executor, Served
 from tomato.gateway.guardrails import OutputSchema, TopicPolicy, repair_request
 from tomato.gateway.limits import Hold, Limiter, current_month
+from tomato.gateway.prompts import FilledPrompt, with_prompt
 from tomato.gateway.schemas import ChatRequest
 from tomato.gateway.sse import Collector
 from tomato.gateway.traces import TracePublisher
@@ -56,6 +57,8 @@ class Call:
     cache: str = "bypass"
     cache_key: CacheKey | None = None
     cache_similarity: float | None = None
+    prompt: FilledPrompt | None = None
+    run_id: str | None = None
     finishing: asyncio.Task | None = None
 
     def bill(self, model: Model, usage: Usage) -> None:
@@ -90,25 +93,32 @@ class ChatService:
         self._finishing: set[asyncio.Task] = set()
 
     async def handle(
-        self, body: ChatRequest, who: Identity, chaos: set[str], fresh: bool
+        self, body: ChatRequest, who: Identity, chaos: set[str], fresh: bool,
+        prompt: FilledPrompt | None = None, fallback: bool = True, run_id: str | None = None,
     ) -> Response:
-        """`fresh` means the caller does not want a cached answer."""
+        """`fresh` means the caller does not want a cached answer. Without `fallback`, only
+        the first model is tried, which evals need: they compare models."""
         redactor = Redactor()
-        payload = redactor.payload(body.payload())
+        payload = body.payload()
+        payload = redactor.payload(with_prompt(payload, prompt) if prompt else payload)
         # The name is logged and traced, so it is redacted too.
         requested = redactor.text(body.model)
         plan = router.plan(body.model, who.policy, self._configured)
+        if not fallback:
+            plan = router.Plan(plan.policy, plan.models[:1], pinned=True)
         call = Call(who, requested, plan, bool(body.stream), _estimate_prompt(payload),
-                    redactions=redactor.counts)
+                    redactions=redactor.counts, prompt=prompt, run_id=run_id)
         wants_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
         try:
             schema = OutputSchema.of_request(payload)
             call.hold = await self._hold(call, payload)
-            await self._topics.check(who.blocked_topics, payload["messages"], chaos, call.bill)
+            await self._topics.check(who.blocked_topics, payload["messages"], chaos, call.bill,
+                                     also=redactor.text(prompt.values) if prompt else "")
             # A cached answer would hide the failure that a chaos test wants to see. And
             # after redaction, questions about two different people can look the same.
             if who.cache_enabled and not (chaos or fresh or call.redactions):
-                call.cache_key = cache_key(payload, plan.policy)
+                call.cache_key = cache_key(
+                    payload, plan.policy, (prompt.name, prompt.version) if prompt else None)
             if call.cache_key:
                 hit = await self._cache.find(who, call.cache_key, call.bill)
                 call.cache = "hit" if hit else "miss"
@@ -155,7 +165,7 @@ class ChatService:
         logger.warning("output does not match the schema, retrying model=%s", served.model.name)
         call.repaired = True
         others = [model for model in call.plan.models if model != served.model]
-        plan = router.Plan(call.plan.policy, [served.model, *others])
+        plan = router.Plan(call.plan.policy, [served.model, *others], call.plan.pinned)
         first_usage = served.reply.get("usage")
         try:
             served = await self._executor.run(
@@ -239,6 +249,9 @@ class ChatService:
             "output_repaired": call.repaired,
             "cache": call.cache,
             "cache_similarity": call.cache_similarity,
+            "prompt": call.prompt.name if call.prompt else None,
+            "prompt_version": call.prompt.version if call.prompt else None,
+            "run_id": call.run_id,
         })
 
 
@@ -313,11 +326,13 @@ class _ChatStream(StreamingResponse):
 
 
 def _headers(call: Call, provider: str, model: str) -> dict[str, str]:
+    prompt = call.prompt
     return {
         "x-tomato-provider": provider,
         "x-tomato-model": model,
         "x-tomato-fallback": str(call.fallback).lower(),
         "x-tomato-cache": call.cache,
+        **({"x-tomato-prompt": f"{prompt.name}@{prompt.version}"} if prompt else {}),
     }
 
 

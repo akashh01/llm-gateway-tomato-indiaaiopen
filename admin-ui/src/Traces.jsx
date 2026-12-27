@@ -66,6 +66,7 @@ function Details({ trace: t }) {
         Time: time(t.created_at),
         "Asked for": `${t.requested_model}${t.stream ? " (streamed)" : ""}`,
         Policy: t.policy,
+        Prompt: t.prompt ? `${t.prompt}, version ${t.prompt_version}` : "–",
         "HTTP status": t.status,
       }} />
       <Facts title="Answer" facts={{
@@ -86,7 +87,7 @@ function Details({ trace: t }) {
   );
 }
 
-export default function Traces({ teamId }) {
+export default function Traces({ teamId, runId }) {
   const [show, setShow] = useState("all");
   const [traces, setTraces] = useState([]);
   const [more, setMore] = useState(false);
@@ -96,6 +97,7 @@ export default function Traces({ teamId }) {
   async function load(last) {
     const query = new URLSearchParams({ show, limit: PAGE });
     if (teamId) query.set("team_id", teamId);
+    if (runId) query.set("run_id", runId);
     if (last) {
       query.set("before", last.created_at);
       query.set("before_id", last.request_id);
@@ -130,7 +132,9 @@ export default function Traces({ teamId }) {
             </button>
           ))}
         </div>
-        {teamId && <a href="#traces">One team only. Show all teams</a>}
+        {(teamId || runId) && (
+          <a href="#traces">{runId ? "One conversation or eval only" : "One team only"}. Show all</a>
+        )}
       </div>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="card scroll">

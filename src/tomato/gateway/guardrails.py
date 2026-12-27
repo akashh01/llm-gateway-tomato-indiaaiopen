@@ -35,11 +35,16 @@ class TopicPolicy:
         self._verdicts: dict[tuple, bool] = {}
 
     async def check(
-        self, topics: tuple[str, ...], messages: list[dict], chaos: set[str], bill: Bill
+        self, topics: tuple[str, ...], messages: list[dict], chaos: set[str], bill: Bill,
+        also: str = "",
     ) -> None:
-        """Raises TopicBlocked, or GuardrailUnavailable if we cannot tell."""
+        """Raises TopicBlocked, or GuardrailUnavailable if we cannot tell.
+
+        `also` is more text from the user: what was filled into a prompt's blanks."""
         topics = tuple(topic.strip() for topic in topics if topic.strip())
         texts = _recent_texts(messages)
+        if also:
+            texts = [*texts[:-1], "\n".join([*texts[-1:], also])]
         if not topics or not texts:
             return
         for topic in topics:

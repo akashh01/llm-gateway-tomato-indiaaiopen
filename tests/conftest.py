@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from tomato.gateway.app import create_app
 from tomato.shared.config import Settings
 from tomato.shared.teams import hash_key
+from tomato.workers import evals as eval_worker
 from tomato.workers import traces as trace_worker
 
 CHUNK_GAP_S = 0.05
@@ -75,7 +76,7 @@ class FakeProvider:
         self.small_answer = "NO"
         self.embedded: list[str] = []
         self.embeddings_down = False
-        self.answers: list[str] = []  # what to say next, instead of "hello from ..."
+        self.answers: list[str | dict] = []  # what to say next: a text, or a whole message
         self.closed_early = threading.Event()
         self.app = FastAPI()
         self.app.post("/{provider}/chat/completions")(self.handle)
@@ -116,6 +117,8 @@ class FakeProvider:
         if body.get("stream"):
             return StreamingResponse(self.stream(provider, command, body),
                                      media_type="text/event-stream")
+        if self.answers and isinstance(self.answers[0], dict):
+            return _reply(self.answers.pop(0))
         if body.get("tools"):
             call = {"id": "call_1", "type": "function",
                     "function": {"name": "get_order", "arguments": '{"id": 42}'}}
@@ -199,6 +202,7 @@ def settings() -> Settings:
         admin_token="admin-secret", eval_hooks_enabled=True,
         openai_api_key="key-openai", gemini_api_key="key-gemini", groq_api_key="key-groq",
         read_timeout_s=0.5, retry_backoff_s=0.01, breaker_open_s=0.5, usd_to_inr=100,
+        eval_interval_s=0,
     )
 
 
@@ -215,6 +219,9 @@ def _servers(settings):
     url, *gateway_server = _serve(app)
     threading.Thread(
         target=lambda: asyncio.run(trace_worker.run(settings)), daemon=True).start()
+    settings = settings.model_copy(update={"gateway_url": url})
+    threading.Thread(
+        target=lambda: asyncio.run(eval_worker.run(settings)), daemon=True).start()
     yield SimpleNamespace(fake=fake, app=app, url=url, settings=settings)
     for server, thread in (gateway_server, fake_server):
         server.should_exit = True
