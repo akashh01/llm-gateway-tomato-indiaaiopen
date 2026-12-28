@@ -49,6 +49,29 @@ Then ask something. Use the same address with `/v1` as `base_url` in any OpenAI 
 - The site runs on a free host. If nobody has used it for 15 minutes, the first request can take
   about a minute.
 
+## Endpoints
+
+All of them share the live address.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/chat/completions` | Chat in OpenAI's format, with `stream`, `tools` and `response_format`. Needs a team's API key: `Authorization: Bearer <api_key>` |
+| `POST /api/eval/team` | Creates a team and returns `{"api_key": "..."}`. Optional body: `rpm`, `budget_inr`, `blocked_topics` |
+| `GET /api/eval/providers` | Lists the providers that are set up: `{"providers": ["gemini", "groq"]}` |
+| `GET /healthz` | Says whether the server is up |
+| `/admin/...` | What the admin UI uses. Needs a login. Documented at [`/docs`](https://tomato-ai-platform-e3sj.onrender.com/docs) |
+
+Request headers for `/v1/chat/completions`, all optional:
+
+| Header | Effect |
+|---|---|
+| `X-Tomato-Chaos: fail-provider=groq` | Treats that provider as down, for this request only |
+| `Cache-Control: no-cache` | Skips the cache |
+| `X-Tomato-Fallback: off` | Uses only the first model, without switching |
+
+Response headers: `x-tomato-provider`, `x-tomato-model`, `x-tomato-fallback`, `x-tomato-cache`,
+`x-tomato-prompt` and `x-request-id`.
+
 ## Feature status
 
 | Feature | Status |
@@ -63,51 +86,28 @@ Then ask something. Use the same address with `/v1` as `base_url` in any OpenAI 
 | Refund agent (LangGraph) | Done |
 | Admin UI for teams, keys, budgets and policies | Done. [Only two teams have a login](#known-limitation-only-two-teams-can-log-in) |
 | Deployment | Done, on free hosting |
-| Load test | Not done, so there are no performance numbers here |
+| Load test | Done, [results below](#load-test) |
 | Shadow traffic, MCP server, A/B routing, personal data in Hindi | Not built |
 
 The live site uses Gemini and Groq. It has no OpenAI key.
 
-## Run
+## Load test
 
-Needs [uv](https://docs.astral.sh/uv/) and Docker.
+Run on 28 December 2026 from a laptop against the live site, which is on a free host with a tenth of a
+CPU. The script first checks chat, streaming, tools, failover, limits and blocked topics, and all of those checks passed.
 
-1. Copy `.env.example` to `.env` and add your provider keys. Fallback needs at least two.
-   For the admin UI, also choose an `ADMIN_PASSWORD`.
-2. `docker compose up -d --wait` starts Postgres and Redis.
-3. Build the admin UI, once and after changing it. Needs [Node](https://nodejs.org) 22 or newer:
-   `cd admin-ui`, `npm ci`, `npm run build`, `cd ..`
-4. `uv run python scripts/dev.py` starts all three services:
+| Test | Result | p50 | p95 |
+|---|---|---|---|
+| 50 health checks at once: network and server only | All answered | 292 ms | 431 ms |
+| Cached streams, one at a time (10): first byte | | 138 ms | 174 ms |
+| 50 cached streams at once, 4 rounds: first byte | 200 of 200 complete, 28 a second | 1,174 ms | 1,844 ms |
+| 10 different questions at once, answered by a real model: whole reply | 10 of 10 | 1,557 ms | 1,797 ms |
 
-| Service | Where | Job |
-|---|---|---|
-| Gateway | `127.0.0.1:8000` | Serves `/v1/chat/completions` |
-| Control plane | `127.0.0.1:8001` | The admin UI, its API (documented at `/docs`), and the refund agent |
-| Workers | | Move traces from the queue into Postgres, and run evals |
-
-If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 4.
-
-Then create a team in the admin UI, or in one step with the test hook, which needs
-`EVAL_HOOKS_ENABLED=true` in `.env`:
-
-    curl -X POST http://127.0.0.1:8000/api/eval/team
-
-Point any OpenAI client at `http://127.0.0.1:8000/v1` with the key you get back.
-
-## Deploy for free
-
-The gateway, control plane and workers can also run as one process behind one address
-(`src/tomato/server.py`), which is what the `Dockerfile` starts. `render.yaml` describes it for
-[Render](https://render.com) with a free Redis; Postgres is on [Supabase](https://supabase.com).
-
-1. Supabase: create a project, switch off its Data API, and copy **Connect > Session pooler**.
-   Render cannot reach the direct address, because that is IPv6 only.
-2. Render: **New > Blueprint**, choose this repository, and fill in the values it asks for.
-3. Have an uptime monitor call `/healthz` every 10 minutes. A free Render service sleeps after 15
-   minutes without a request, and then takes about a minute to wake.
-
-Free Redis forgets everything when it restarts. Budgets are then counted again from the traces in
-Postgres; rate-limit windows start afresh and traces not yet saved are lost.
+- The 50 streams repeat one cached question, so they measure the gateway and not a provider. More real
+  requests would use up the free model quota.
+- Nothing failed at 50 at once, but requests queue for the small CPU: the first byte takes about 1.2
+  seconds instead of 0.14. This says how the free host copes, not how fast the design can be.
+- To repeat it: `uv run python scripts/load_test.py https://tomato-ai-platform-e3sj.onrender.com`
 
 ## Choosing a model
 
@@ -258,7 +258,6 @@ policies, prompts, evals, and the refund agent.
 - **Latency** covers successful requests that reached a provider, because cache hits would make
   providers look faster. **Errors** are 5xx and broken streams, as a share of the requests that
   were let in. Limits, blocked topics and invalid requests are counted apart, as **refused**.
-- To work on the UI, run `npm run dev` in `admin-ui/` next to `scripts/dev.py`.
 
 ### Known limitation: only two teams can log in
 
@@ -277,11 +276,50 @@ the same, but only `admin` can look at them.
 Each provider has its own file in `src/tomato/gateway/providers/`. Shared HTTP, streaming
 and error handling is in `base.py`; a provider can override any of it.
 
-## Test
+## Run it locally
+
+Not needed to try the platform: the live site has everything.
+
+<details>
+<summary>Setup, tests and UI development</summary>
+
+### Setup
+
+Needs [uv](https://docs.astral.sh/uv/) and Docker.
+
+1. Copy `.env.example` to `.env` and add your provider keys. Fallback needs at least two.
+   For the admin UI, also choose an `ADMIN_PASSWORD`.
+2. `docker compose up -d --wait` starts Postgres and Redis.
+3. Build the admin UI, once and after changing it. Needs [Node](https://nodejs.org) 22 or newer:
+   `cd admin-ui`, `npm ci`, `npm run build`, `cd ..`
+4. `uv run python scripts/dev.py` starts all three services:
+
+| Service | Where | Job |
+|---|---|---|
+| Gateway | `127.0.0.1:8000` | Serves `/v1/chat/completions` |
+| Control plane | `127.0.0.1:8001` | The admin UI, its API (documented at `/docs`), and the refund agent |
+| Workers | | Move traces from the queue into Postgres, and run evals |
+
+If port 8000 or 8001 is taken, set `GATEWAY_PORT` or `CONTROL_PORT` before step 4.
+
+Then create a team in the admin UI, or in one step with the test hook, which needs
+`EVAL_HOOKS_ENABLED=true` in `.env`:
+
+    curl -X POST http://127.0.0.1:8000/api/eval/team
+
+Point any OpenAI client at `http://127.0.0.1:8000/v1` with the key you get back.
+
+### Tests
 
     uv run pytest                          # fake providers; needs docker compose up
     uv run python scripts/live_check.py    # real providers; needs scripts/dev.py running
     uv run python scripts/live_features.py # guardrails and cache; wait a minute in between
+
+### UI development
+
+To work on the UI, run `npm run dev` in `admin-ui/` next to `scripts/dev.py`.
+
+</details>
 
 ## AI usage log
 
