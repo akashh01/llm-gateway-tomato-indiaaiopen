@@ -42,12 +42,12 @@ Then ask something. Use the same address with `/v1` as `base_url` in any OpenAI 
 
   | Username | Password | Sees |
   |---|---|---|
-  | `admin` | `Alpharomereo123` | Every team, including those made with `/api/eval/team` |
+  | `admin` | Changed, see the note | Every team, including those made with `/api/eval/team` |
   | `support` | `Messi@2022` | Only Customer Support, with the refund agent |
   | `restaurants` | `Neymer@2023` | Only Restaurant Partners |
 
-  `admin` can change everything on this shared demo, so please leave the example teams' budgets and keys
-  as they are.
+  > **Note:** for safety, the `admin` password was changed after the automated tests on this project had
+  > run. If you need it, please contact me.
 - The site runs on a free host. If nobody has used it for 15 minutes, the first request can take
   about a minute.
 
