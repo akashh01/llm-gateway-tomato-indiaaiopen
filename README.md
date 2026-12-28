@@ -1,5 +1,7 @@
 # Tomato AI Platform
 
+*Built for the India AI Open, Round 2 challenge (AI Engineer, Scale).*
+
 One OpenAI-compatible gateway that all of Tomato's teams use to reach language models. It checks each
 team's key, limits and budget, hides personal data, picks a model, switches to another provider when
 one fails, and records what every request cost. A refund agent runs on top of it as an example app.
