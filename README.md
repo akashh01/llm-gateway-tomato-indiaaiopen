@@ -93,8 +93,13 @@ The live site uses Gemini and Groq. It has no OpenAI key.
 
 ## Load test
 
-Run on 28 December 2026 from a laptop against the live site, which is on a free host with a tenth of a
-CPU. The script first checks chat, streaming, tools, failover, limits and blocked topics, and all of those checks passed.
+Run from a laptop against the live site, which is on a free host with a tenth of a CPU. The script
+first checks chat, streaming, tools, failover, limits and blocked topics, and all of those checks
+passed.
+
+> **Note:** Groq's free plan allows only 100 requests a day per model. Once that is used up, the load
+> test may fail, because the check that switches Gemini off has only Groq left to answer. Normal
+> requests switch to Gemini, as long as its own free limit lasts.
 
 | Test | Result | p50 | p95 |
 |---|---|---|---|
