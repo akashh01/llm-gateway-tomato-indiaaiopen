@@ -28,7 +28,7 @@ flowchart LR
 | Part | Job | If it stops |
 |---|---|---|
 | Gateway (`gateway/`) | Serves requests | No answers |
-| Control plane (`control/`) | Admin UI and its API: teams, keys, prompts, dashboard | Requests go on; nobody can change settings |
+| Control plane (`control/`) | Admin UI and its API: teams, keys, prompts, dashboard. Also the MCP server | Requests go on; nobody can change settings |
 | Trace worker (`workers/traces.py`) | Moves traces from Redis to Postgres | Requests go on; the dashboard falls behind, then catches up |
 | Eval worker (`workers/evals.py`) | Compares prompt versions and models | Runs wait, then continue where they were |
 | Refund agent (`agent/`) | Example app, an ordinary client of the gateway | Only the demo stops |
@@ -232,6 +232,28 @@ instructions are the registry prompt `refund-agent`.
 - Conversations are kept in memory (the last 200), so a restart forgets them. The mock orders are
   shared by everyone; **Reset orders** restores them.
 
+### MCP server
+
+`/mcp` lets an AI app ask about the platform in plain words: "which team spent the most yesterday?". It
+is part of the control plane (`control/mcp.py`), so the gateway does not depend on it.
+
+| Tool | Answers |
+|---|---|
+| `team_usage` | Who spent the most in a period, with requests, errors, latency and cache hits |
+| `budget_status` | Who is closest to this month's budget |
+| `model_usage` | Which models answered, and what they cost |
+| `recent_problems` | What failed or was refused, and why |
+
+- **The caller's AI does the thinking.** The tools only return numbers and never call a model, so a
+  question costs the platform nothing in tokens.
+- **It cannot change anything.** There are only these four tools, no free SQL, and they run in read-only
+  database transactions of at most 5 seconds per query. The access it needs is separate from the admin's.
+- **Periods have names** (`yesterday`, `last_7_days`), because an AI often gets today's date wrong. They
+  are Indian days, like the budgets.
+- **Nothing is hidden silently.** Lists stop at 20 rows but the total covers all. Teams made by automated
+  tests are left out unless asked for, and the answer says how much that was.
+- It keeps no sessions, so a restart or a second server breaks nothing.
+
 ### Admin UI and logins
 
 `admin` sees all teams. A team's login sees only its own data, and gets a 404 for the id of anything
@@ -292,6 +314,7 @@ erDiagram
 | Requests are let in while any budget is left | Simple, and callers are rarely refused wrongly | The last one can go slightly over |
 | Postgres for vectors too | One database to run and back up. A lookup only searches one team's entries with the same context | A team with very many entries would need an index |
 | Logins only for `admin` and two example teams | Enough to show that teams are separate, without building user management | Other teams depend on the admin to see their traces, and there is no record of which person did something. Next: single sign-on, with people assigned to teams |
+| The MCP server has four fixed tools, not free SQL | An AI cannot read key hashes, change data or run a heavy query | A new kind of question needs a new tool |
 | Refund rules are in code, not in the prompt | A tricked model still cannot refund too much | Changing a rule needs a deploy |
 
 ## What breaks first at 10x

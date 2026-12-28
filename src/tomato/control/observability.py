@@ -15,18 +15,18 @@ from tomato.control.auth import CurrentUser, current_user
 
 router = APIRouter(prefix="/admin", dependencies=[Depends(current_user)])
 
-_ERROR = "(r.status >= 500 OR r.outcome LIKE 'stream\\_%')"
-_REFUSED = "(r.status BETWEEN 400 AND 499)"
+ERROR = "(r.status >= 500 OR r.outcome LIKE 'stream\\_%')"
+REFUSED = "(r.status BETWEEN 400 AND 499)"
 # Cache hits take milliseconds, and would make the providers look faster than they are.
 _TIMED = "(r.outcome = 'ok' AND r.cache IS DISTINCT FROM 'hit')"
 
-_NUMBERS = f"""
+NUMBERS = f"""
     count(*) AS requests,
-    count(*) FILTER (WHERE {_ERROR}) AS errors,
-    count(*) FILTER (WHERE {_REFUSED}) AS refused,
+    count(*) FILTER (WHERE {ERROR}) AS errors,
+    count(*) FILTER (WHERE {REFUSED}) AS refused,
     -- Refused requests never ran, so they cannot have failed either.
-    count(*) FILTER (WHERE {_ERROR})::float
-        / nullif(count(*) FILTER (WHERE NOT {_REFUSED}), 0) AS error_rate,
+    count(*) FILTER (WHERE {ERROR})::float
+        / nullif(count(*) FILTER (WHERE NOT {REFUSED}), 0) AS error_rate,
     percentile_cont(0.5) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE {_TIMED}) AS p50_ms,
     percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE {_TIMED}) AS p95_ms,
     coalesce(sum(r.total_tokens), 0)::bigint AS tokens,
@@ -45,11 +45,11 @@ _SINCE = "r.created_at > now() - make_interval(hours => $1)"
 _TIMELINE = f"""
     WITH bars AS (
         SELECT date_bin($2, r.created_at, $3) AS start,
-               count(*) FILTER (WHERE {_ERROR}) AS errors,
-               count(*) FILTER (WHERE {_REFUSED}) AS refused,
-               count(*) FILTER (WHERE r.cache = 'hit' AND NOT {_ERROR}) AS cache_hits,
+               count(*) FILTER (WHERE {ERROR}) AS errors,
+               count(*) FILTER (WHERE {REFUSED}) AS refused,
+               count(*) FILTER (WHERE r.cache = 'hit' AND NOT {ERROR}) AS cache_hits,
                count(*) FILTER (WHERE r.cache IS DISTINCT FROM 'hit' AND r.status < 400
-                                AND NOT {_ERROR}) AS answered,
+                                AND NOT {ERROR}) AS answered,
                sum(r.cost_inr)::float AS cost_inr
         FROM traces r WHERE {_SINCE} AND ($4::uuid IS NULL OR r.team_id = $4)
         GROUP BY 1)
@@ -70,9 +70,9 @@ async def stats(request: Request, user: CurrentUser, hours: Hours = 24) -> dict:
     pool: asyncpg.Pool = request.app.state.pool
     of = (hours, user.team_id)
     since = f"{_SINCE} AND ($2::uuid IS NULL OR r.team_id = $2)"
-    total = await pool.fetchrow(f"SELECT {_NUMBERS} FROM traces r WHERE {since}", *of)
+    total = await pool.fetchrow(f"SELECT {NUMBERS} FROM traces r WHERE {since}", *of)
     teams = await pool.fetch(
-        f"""SELECT r.team_id, t.name AS team, {_NUMBERS}
+        f"""SELECT r.team_id, t.name AS team, {NUMBERS}
             FROM traces r LEFT JOIN teams t ON t.id = r.team_id
             WHERE {since} GROUP BY r.team_id, t.name
             ORDER BY cost_inr DESC, requests DESC LIMIT 100""", *of)
@@ -100,7 +100,7 @@ async def list_traces(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[dict]:
     """Newest first. For the next page, send the last row's created_at and request_id."""
-    only = {"all": "true", "errors": _ERROR, "refused": _REFUSED, "fallbacks": "r.fallback",
+    only = {"all": "true", "errors": ERROR, "refused": REFUSED, "fallbacks": "r.fallback",
             "cache_hits": "r.cache = 'hit'"}[show]
     rows = await request.app.state.pool.fetch(
         f"""SELECT r.request_id, r.created_at, r.team_id, t.name AS team, r.requested_model,

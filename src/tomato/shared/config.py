@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     restaurants_password: SecretStr = SecretStr("")
     # For scripts: Authorization: Bearer <token> has the rights of `admin`.
     admin_token: SecretStr = SecretStr("")
+    # For AI apps: reads every team's numbers through /mcp, and nothing else. Empty = no /mcp.
+    mcp_token: SecretStr = SecretStr("")
     ui_dir: Path = Path("admin-ui/dist")
 
     # /api/eval/* lets anyone create a team, so it is off unless asked for. Teams it

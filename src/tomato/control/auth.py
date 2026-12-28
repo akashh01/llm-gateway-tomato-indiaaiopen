@@ -67,7 +67,7 @@ class Accounts:
             failures.popleft()
         if len(failures) >= MAX_FAILURES:
             raise HTTPException(429, "Too many wrong passwords. Try again in a minute.")
-        if not _same(password, expected):
+        if not same(password, expected):
             failures.append(time.monotonic())
             logger.warning("login failed account=%s", username)
             return None
@@ -78,7 +78,7 @@ class Accounts:
         return User(name, None if name == ADMIN else self._teams[name])
 
     def user_of_token(self, token: str) -> User | None:
-        return self._user(ADMIN) if self._token and _same(token, self._token) else None
+        return self._user(ADMIN) if self._token and same(token, self._token) else None
 
     def new_session(self, user: User) -> str:
         claims = {"user": user.name, "expires": int(time.time()) + SESSION_S}
@@ -90,7 +90,7 @@ class Accounts:
         try:
             claims = json.loads(base64.urlsafe_b64decode(content))
             name, expires = claims["user"], claims["expires"]
-            if name in self._passwords and _same(signature, self._sign(name, content)):
+            if name in self._passwords and same(signature, self._sign(name, content)):
                 return self._user(name) if time.time() < expires else None
         except (ValueError, TypeError, KeyError):
             pass
@@ -103,7 +103,7 @@ class Accounts:
         return hmac.new(key, content.encode(), hashlib.sha256).hexdigest()
 
 
-def _same(a: str, b: str) -> bool:
+def same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 

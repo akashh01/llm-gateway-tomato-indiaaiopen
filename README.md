@@ -89,7 +89,8 @@ Response headers: `x-tomato-provider`, `x-tomato-model`, `x-tomato-fallback`, `x
 | Admin UI for teams, keys, budgets and policies | Done. [Only two teams have a login](#known-limitation-only-two-teams-can-log-in) |
 | Deployment | Done, on free hosting |
 | Load test | Done, [results below](#load-test) |
-| Shadow traffic, MCP server, A/B routing, personal data in Hindi | Not built |
+| [MCP server](ARCHITECTURE.md#mcp-server): lets an AI app ask "which team spent the most yesterday?" | Done, read-only, not open to the public |
+| Shadow traffic, A/B routing, personal data in Hindi | Not built |
 
 How each part works, with a diagram of what happens to a request, is in
 [ARCHITECTURE.md](ARCHITECTURE.md#what-happens-to-a-request).

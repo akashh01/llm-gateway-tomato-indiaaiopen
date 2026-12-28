@@ -4,7 +4,7 @@ Runs as its own service. If it is down, the gateway keeps serving.
 """
 
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from tomato.agent import app as agent
-from tomato.control import auth, evals, observability, prompts
+from tomato.control import auth, evals, mcp, observability, prompts
 from tomato.control.access import Pool, admin_only, check_team, found, support_only
 from tomato.control.auth import ADMIN, Accounts, CurrentUser, User, current_user
 from tomato.shared import db, demo, teams
@@ -193,6 +193,8 @@ async def _check_key(user: User, pool: asyncpg.Pool, key_id: UUID) -> None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     configure_logging(settings.log_level)
+    token = settings.mcp_token.get_secret_value()
+    mcp_server = mcp.ReadOnlyMcp(token, lambda: app.state.pool) if token else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -201,7 +203,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         demo_teams = await demo.seed(app.state.pool)
         app.state.accounts = Accounts(settings, demo_teams)
         app.state.agent = await agent.start(settings, app.state.pool, demo_teams["support"])
-        yield
+        async with mcp_server.running() if mcp_server else nullcontext():
+            yield
         await app.state.agent.close()
         await app.state.pool.close()
 
@@ -222,6 +225,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; frame-ancestors 'none'")
         return response
+
+    if mcp_server:
+        app.add_route(mcp.PATH, mcp_server, include_in_schema=False)
 
     # Last, because it answers every path that nothing above has claimed.
     if settings.ui_dir.is_dir():
