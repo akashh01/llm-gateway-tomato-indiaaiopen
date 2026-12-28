@@ -131,9 +131,9 @@ def _build(pool: Callable[[], asyncpg.Pool]) -> MCPServer:
             [total] = await query(
                 f"""SELECT count(DISTINCT r.team_id) AS teams, {NUMBERS}
                     {_FROM} WHERE {_SHOWN}""", *of)
+            left_out = await _left_out(query, *of)
             return _about(period, start, end) | {
-                "teams": teams, "total": total, **await _left_out(query, *of),
-                **({} if teams else {"note": "No team sent a request in this period."})}
+                "teams": teams, "total": total, **left_out, **({} if teams else _empty(left_out))}
 
         return await ask("team_usage", work)
 
@@ -183,9 +183,9 @@ def _build(pool: Callable[[], asyncpg.Pool]) -> MCPServer:
                 f"""SELECT r.provider, r.model, {NUMBERS} {_FROM}
                     WHERE {_SHOWN} AND r.model IS NOT NULL GROUP BY r.provider, r.model
                     ORDER BY cost_inr DESC, requests DESC LIMIT {MAX_ROWS}""", *of)
+            left_out = await _left_out(query, *of)
             return _about(period, start, end) | {
-                "models": models, **await _left_out(query, *of),
-                **({} if models else {"note": "No model answered in this period."})}
+                "models": models, **left_out, **({} if models else _empty(left_out))}
 
         return await ask("model_usage", work)
 
@@ -238,6 +238,13 @@ async def _left_out(query: Query, start: datetime, end: datetime, include_tests:
                    coalesce(sum(r.cost_inr), 0)::float AS cost_inr
             {_FROM} WHERE {_DURING} AND {_TEST}""", start, end)
     return {"test_teams_left_out": tests}
+
+
+def _empty(left_out: dict) -> dict:
+    """Why a list is empty, in words, or an AI may guess."""
+    if left_out and left_out["test_teams_left_out"]["requests"]:
+        return {"note": "Only test teams sent requests in this period, and they are left out here."}
+    return {"note": "Nothing to show: no requests in this period that this list covers."}
 
 
 def _about(period: Period, start: datetime, end: datetime) -> dict:

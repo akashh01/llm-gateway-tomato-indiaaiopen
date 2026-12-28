@@ -127,8 +127,20 @@ def test_which_team_spent_the_most_yesterday(server):
 
 
 def test_says_so_when_nothing_happened(server):
-    answer = call(server, "team_usage", period="last_month")
-    assert answer["teams"] == [] and "No team" in answer["note"]
+    sql("DELETE FROM traces")
+    for tool, rows in (("team_usage", "teams"), ("model_usage", "models")):
+        answer = call(server, tool, period="last_month")
+        assert answer[rows] == [] and "no requests" in answer["note"]
+
+
+def test_says_so_when_only_test_teams_were_active(server):
+    sql("DELETE FROM traces")
+    add_trace(new_team("eval", "eval"), just_now(), 1)
+    for tool, rows in (("team_usage", "teams"), ("model_usage", "models")):
+        answer = call(server, tool, period="last_hour")
+        assert answer[rows] == [] and "Only test teams" in answer["note"]
+        everyone = call(server, tool, period="last_hour", include_test_teams=True)
+        assert len(everyone[rows]) == 1 and "note" not in everyone
 
 
 def test_long_lists_are_cut_but_the_total_is_not(server):
